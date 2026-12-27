@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Lint with ruff
+        run: uv run ruff check src tests
+      - name: Type-check with mypy --strict
+        run: uv run mypy --strict src tests
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run pytest -v -m "not oracle and not corpus"
+
+  c8-and-bun-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: oven-sh/setup-bun@v2
+      - run: uv sync --frozen
+      - name: Install c8 oracle CLI
+        run: npm install -g c8 && c8 --help | head -n 5 && node --version && bun --version
+      - name: Run live differential parity against real c8 (Node V8) and Bun
+        run: uv run pytest -v tests/test_live_oracle_parity.py -k "not agent_introspection"
+
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Check distribution metadata with twine
+        run: uv run twine check --strict dist/*
+      - name: Verify wheel and sdist contents
+        run: |
+          uv run python - <<'PY'
+          import tarfile, zipfile
+          from pathlib import Path
+
+          whl = next(Path("dist").glob("py_c8_cov-*.whl"))
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+              assert "py_c8_cov/py.typed" in names, "Missing py.typed in wheel"
+              assert any(n.endswith("licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
+              assert any(n.endswith("licenses/THIRD_PARTY_NOTICES.md") for n in names), "Missing THIRD_PARTY_NOTICES.md in wheel"
+              assert not any("HANDOFF.md" in n for n in names), "HANDOFF.md leaked into wheel"
+
+          sdist = next(Path("dist").glob("py_c8_cov-*.tar.gz"))
+          with tarfile.open(sdist, "r:gz") as tf:
+              names = tf.getnames()
+              assert any(n.endswith("/LICENSE") for n in names), "Missing LICENSE in sdist"
+              assert any(n.endswith("/THIRD_PARTY_NOTICES.md") for n in names), "Missing THIRD_PARTY_NOTICES.md in sdist"
+              assert any(n.endswith("/README.md") for n in names), "Missing README.md in sdist"
+              assert any(n.endswith("/CHANGELOG.md") for n in names), "Missing CHANGELOG.md in sdist"
+              assert not any("HANDOFF.md" in n for n in names), "HANDOFF.md leaked into sdist"
+          print("Archive verification passed:", whl.name, sdist.name)
+          PY
+      - name: Isolated --no-deps wheel and sdist smoke tests
+        run: |
+          set -euo pipefail
+          for dist_file in dist/py_c8_cov-*.whl dist/py_c8_cov-*.tar.gz; do
+            TMP_VENV="$(mktemp -d)"
+            uv venv --no-project --python 3.12 "${TMP_VENV}"
+            uv pip install --python "${TMP_VENV}/bin/python" --no-deps "${dist_file}"
+            "${TMP_VENV}/bin/py-c8-cov" --version
+            "${TMP_VENV}/bin/python" -c '
+          import tempfile
+          from pathlib import Path
+          import py_c8_cov
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              (root / "src").mkdir()
+              (root / "src" / "a.ts").write_text("export const a = () => 1;\n", encoding="utf-8")
+              (root / "src" / "a.test.ts").write_text("import { a } from \"./a\";\na();\n", encoding="utf-8")
+              lcov = root / "lcov.info"
+              lcov.write_text("SF:src/a.ts\nDA:1,2\nLF:1\nLH:1\nend_of_record\n", encoding="utf-8")
+              rep = py_c8_cov.analyze_repository(root, artifacts=[lcov])
+              data = py_c8_cov.to_enaible_json(rep)
+              assert data["mode"] == "hybrid" and data["summary"]["line_coverage_pct"] == 100.0
+          '
+            rm -rf "${TMP_VENV}"
+          done

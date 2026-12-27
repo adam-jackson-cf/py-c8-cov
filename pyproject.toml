@@ -1,0 +1,106 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "py-c8-cov"
+dynamic = ["version"]
+description = "Zero-dependency pure-Python 3.12+ port of c8, v8-to-istanbul, Istanbul, Bun LCOV, and TS/JS coverage reachability"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.12"
+authors = [{ name = "Adam Jackson", email = "adam.jackson@createfuture.com" }]
+maintainers = [{ name = "Adam Jackson", email = "adam.jackson@createfuture.com" }]
+keywords = [
+    "c8",
+    "v8",
+    "v8-to-istanbul",
+    "istanbul",
+    "lcov",
+    "coverage",
+    "sourcemap",
+    "typescript",
+    "javascript",
+    "bun",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.scripts]
+py-c8-cov = "py_c8_cov.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/adam-jackson-cf/py-c8-cov"
+Repository = "https://github.com/adam-jackson-cf/py-c8-cov"
+Issues = "https://github.com/adam-jackson-cf/py-c8-cov/issues"
+Changelog = "https://github.com/adam-jackson-cf/py-c8-cov/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "twine>=6.1.0",
+]
+
+[tool.hatch.version]
+path = "src/py_c8_cov/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/py_c8_cov"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/py_c8_cov",
+    "/tests",
+    "/checks",
+    "/docs",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/SECURITY.md",
+    "/pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["py_c8_cov", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+warn_unused_ignores = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "oracle: differential parity tests executing live c8 (Node V8) and Bun binaries",
+    "corpus: structural parity and performance tests against the 8-repo TypeScript/JavaScript corpus",
+]
+addopts = "-ra"

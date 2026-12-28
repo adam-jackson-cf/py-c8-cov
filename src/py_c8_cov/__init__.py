@@ -41,7 +41,7 @@ from .runner import (
 from .sourcemap import SourceMapV3, decode_vlq_segment
 from .v8_engine import V8ToIstanbul, parse_v8_coverage
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "AnalysisMode",

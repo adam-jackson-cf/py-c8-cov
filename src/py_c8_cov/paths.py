@@ -167,6 +167,13 @@ _SUPERTEST_CONTENT_RE = re.compile(
 _NODE_VM_CONTENT_RE = re.compile(
     r"""from\s+['"](?:node:)?vm['"]|require\(['"](?:node:)?vm['"]\)"""
 )
+_TEST_RUNNER_MODULES: frozenset[str] = frozenset(
+    {"vitest", "@jest/globals", "@playwright/test", "node:test", "bun:test"}
+)
+_TEST_RUNNER_IMPORT_RE = re.compile(
+    r"""(?:^[ \t]*import\s+(?!type\b)[^;\n]*?\bfrom\s+|require\s*\(\s*)['"](?:vitest|@jest/globals|@playwright/test|node:test|bun:test)['"]""",
+    re.MULTILINE,
+)
 
 
 def file_url_to_path(url_or_path: str) -> str:
@@ -544,7 +551,12 @@ def is_type_only_ts_source(
     return True
 
 
-def detect_test_harnesses(rel_path: str, source: str) -> list[str]:
+def detect_test_harnesses(
+    rel_path: str,
+    source: str,
+    *,
+    imported_specifiers: frozenset[str] | set[str] | None = None,
+) -> list[str]:
     """Detect specialized test harnesses (typecheck, playwright, supertest, node:vm)."""
     harnesses: list[str] = []
     lower = rel_path.lower()
@@ -554,12 +566,28 @@ def detect_test_harnesses(rel_path: str, source: str) -> list[str]:
     ):
         harnesses.append("typecheck")
     if "playwright" in lower.split("/") or (
-        "@playwright/test" in source and _PLAYWRIGHT_CONTENT_RE.search(source)
+        (
+            (imported_specifiers is None and "@playwright/test" in source)
+            or (imported_specifiers is not None and "@playwright/test" in imported_specifiers)
+        )
+        and _PLAYWRIGHT_CONTENT_RE.search(source)
     ):
         harnesses.append("playwright")
-    if "supertest" in source and _SUPERTEST_CONTENT_RE.search(source):
+    if (
+        (imported_specifiers is None and "supertest" in source)
+        or (imported_specifiers is not None and "supertest" in imported_specifiers)
+    ) and _SUPERTEST_CONTENT_RE.search(source):
         harnesses.append("supertest")
-    if ("'vm'" in source or '"vm"' in source or "'node:vm'" in source or '"node:vm"' in source) and _NODE_VM_CONTENT_RE.search(source):
+    if (
+        (
+            imported_specifiers is None
+            and ("vm'" in source or 'vm"' in source)
+        )
+        or (
+            imported_specifiers is not None
+            and ("vm" in imported_specifiers or "node:vm" in imported_specifiers)
+        )
+    ) and _NODE_VM_CONTENT_RE.search(source):
         harnesses.append("node:vm")
     return harnesses
 
@@ -569,6 +597,7 @@ def classify_ts_js_file(
     source: str | None = None,
     *,
     stripped_source: str | None = None,
+    imported_specifiers: frozenset[str] | set[str] | None = None,
 ) -> tuple[FileRole, str | None]:
     """Classify a TS/JS file into (role, reason) with anchored rules.
 
@@ -652,6 +681,25 @@ def classify_ts_js_file(
         if seg == "integration" and idx == 0:
             return ("test", "integration_test_dir")
 
+    # 4b. Content-based test-runner import detection for unconventional test paths (e.g., qa/checks/verify.ts)
+    if source is not None and (
+        (
+            imported_specifiers is not None
+            and not _TEST_RUNNER_MODULES.isdisjoint(imported_specifiers)
+        )
+        or (
+            imported_specifiers is None
+            and (
+                "vitest" in source
+                or "@jest/globals" in source
+                or "@playwright/test" in source
+                or "node:test" in source
+                or "bun:test" in source
+            )
+        )
+    ) and _TEST_RUNNER_IMPORT_RE.search(source):
+        return ("test", "test_runner_import")
+
     # 5. Non-executable production TS/JS modules (interfaces, pure types, pure barrels, generated headers)
     if (
         lower_name.endswith(".interface.ts") or lower_name.endswith(".interfaces.ts")
@@ -666,6 +714,10 @@ def classify_ts_js_file(
         header = source[:512]
         if _GENERATED_HEADER_RE.search(header):
             return ("non_production", "generated_header")
+        if stripped_source is None:
+            no_block = _BLOCK_COMMENT_RE.sub("", source) if "/*" in source else source
+            if _RUNTIME_QUICK_RE.search(no_block):
+                return ("prod", None)
         if is_pure_barrel_source(source, stripped=stripped_source):
             return ("non_executable", "barrel_reexport")
         if is_type_only_ts_source(source, norm, stripped=stripped_source):

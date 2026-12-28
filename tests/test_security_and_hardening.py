@@ -12,12 +12,14 @@ from py_c8_cov import (
     SourceMapV3,
     WorkspaceResolver,
     analyze_repository,
+    classify_ts_js_file,
     discover_coverage_artifacts,
     normalize_coverage_path,
     parse_istanbul_json,
     parse_lcov,
     parse_lcov_text,
     parse_v8_coverage,
+    to_enaible_json,
 )
 from py_c8_cov.resolver import compute_static_reachability
 from py_c8_cov.v8_engine import _source_from_cache_entry
@@ -940,3 +942,130 @@ def test_hybrid_prod_reexport_transitive_expansion(tmp_path: Path) -> None:
     assert rep.files["src/hybrid.ts"].reachability == "transitive"
     assert rep.files["src/leaf.ts"].reachability == "transitive"
     assert rep.files["src/leaf.ts"].linked_tests == ("src/entry.test.ts",)
+
+
+# --- v0.2.1 silent-cap elimination, structured warnings, and content test detection ---
+
+
+def test_large_source_file_not_silently_truncated_and_explicit_cap_warns(tmp_path: Path) -> None:
+    """Large TS files (>256 KiB) are read completely by default; explicit max_source_bytes emits a warning."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "target.ts").write_text("export const ok = () => 1;\n", encoding="utf-8")
+    # Place import after >300 KiB of padding so old 256 KiB cap would have missed it
+    padding = "// " + ("x" * 96) + "\n"
+    large_test = (padding * 3200) + "import { ok } from './target';\nok();\n"
+    assert len(large_test.encode("utf-8")) > 300_000
+    (tmp_path / "src" / "big.test.ts").write_text(large_test, encoding="utf-8")
+
+    rep_full = analyze_repository(tmp_path, discover_artifacts=False)
+    assert rep_full.files["src/target.ts"].reachability == "direct"
+    assert rep_full.warnings == ()
+
+    rep_capped = analyze_repository(
+        tmp_path, discover_artifacts=False, max_source_bytes=1024
+    )
+    assert rep_capped.files["src/target.ts"].reachability == "unreached"
+    assert any("source_read_truncated: src/big.test.ts" in w for w in rep_capped.warnings)
+
+
+def test_workspace_resolver_warns_on_oversized_config_and_extends_depth(tmp_path: Path) -> None:
+    """Oversized package.json/tsconfig.json and deep extends chains surface structured warnings."""
+    repo = tmp_path / "oversized"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    # Write a >2 MiB package.json so default _MAX_CONFIG_FILE_BYTES triggers
+    big_desc = "a" * (2 * 1024 * 1024 + 100)
+    (repo / "package.json").write_text(
+        json.dumps({"name": "huge", "description": big_desc}), encoding="utf-8"
+    )
+    # Build a 19-level tsconfig extends chain (> _MAX_TSCONFIG_EXTENDS_DEPTH = 16)
+    for i in range(19):
+        cfg: dict[str, object] = {}
+        if i < 18:
+            cfg["extends"] = f"./tsconfig.{i + 1}.json"
+        else:
+            cfg["compilerOptions"] = {"paths": {"@deep/*": ["src/*"]}}
+        name = "tsconfig.json" if i == 0 else f"tsconfig.{i}.json"
+        (repo / name).write_text(json.dumps(cfg), encoding="utf-8")
+
+    res = WorkspaceResolver(repo, {"src/a.ts"})
+    assert any("config_file_too_large: package.json" in w for w in res.warnings)
+    assert any("tsconfig_depth_limit:" in w for w in res.warnings)
+
+    # Warnings also propagate through analyze_repository into to_enaible_json
+    rep = analyze_repository(repo, discover_artifacts=False)
+    assert any("config_file_too_large: package.json" in w for w in rep.warnings)
+    assert any("tsconfig_depth_limit:" in w for w in rep.warnings)
+    payload = to_enaible_json(rep)
+    assert payload["warnings"] == list(rep.warnings)
+
+
+def test_discover_coverage_artifacts_probes_beyond_first_two_v8_candidates(tmp_path: Path) -> None:
+    """V8 coverage directory discovery must not stop after the first 2 non-V8 coverage-*.json files."""
+    v8_dir = tmp_path / "coverage" / "tmp"
+    v8_dir.mkdir(parents=True)
+    for idx in (1, 2, 3):
+        (v8_dir / f"coverage-0{idx}.json").write_text('{"meta": true}', encoding="utf-8")
+    (v8_dir / "coverage-04.json").write_text('{"result": []}', encoding="utf-8")
+
+    discovered = discover_coverage_artifacts(tmp_path)
+    assert v8_dir.resolve() in discovered
+
+
+def test_parse_v8_coverage_warns_when_synthetic_source_cap_triggers(tmp_path: Path) -> None:
+    """Oversized source-map-cache lineLengths emits an explicit v8_synthetic_source_skipped warning."""
+    js_file = tmp_path / "app.js"
+    js_file.write_text("export const x = 1;\n", encoding="utf-8")
+    v8_json = tmp_path / "cov.json"
+    v8_json.write_text(
+        json.dumps(
+            {
+                "result": [
+                    {
+                        "scriptId": "1",
+                        "url": js_file.as_uri(),
+                        "functions": [
+                            {
+                                "functionName": "",
+                                "isBlockCoverage": True,
+                                "ranges": [{"startOffset": 0, "endOffset": 19, "count": 1}],
+                            }
+                        ],
+                    }
+                ],
+                "source-map-cache": {
+                    js_file.as_uri(): {
+                        "data": {
+                            "version": 3,
+                            "sources": ["app.ts"],
+                            "sourcesContent": ["export const x = 1;\n"],
+                            "mappings": "AAAA",
+                        },
+                        "lineLengths": [10_000_000_000],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = parse_v8_coverage(v8_json, source_root=tmp_path)
+    assert any("v8_synthetic_source_skipped" in w for w in rep.warnings)
+    assert any("v8_synthetic_source_skipped" in w for w in to_enaible_json(rep)["warnings"])
+
+
+def test_classify_ts_js_file_detects_test_runner_imports_in_unconventional_paths() -> None:
+    """Unconventional paths importing vitest/@jest/globals/@playwright/test/node:test/bun:test classify as tests."""
+    for imp in (
+        "import { describe, it, expect } from 'vitest';\n",
+        'import { test, expect } from "@jest/globals";\n',
+        "import { test, expect } from '@playwright/test';\n",
+        "import test from 'node:test';\n",
+        "import { describe, test } from 'bun:test';\n",
+        "const { test } = require('node:test');\n",
+    ):
+        assert classify_ts_js_file("qa/checks/verify.ts", imp) == ("test", "test_runner_import")
+
+    # Type-only imports from vitest must NOT misclassify a production module as a test
+    type_only_imp = "import type { TestContext } from 'vitest';\nexport const run = (c: TestContext) => c;\n"
+    assert classify_ts_js_file("src/helper.ts", type_only_imp) == ("prod", None)

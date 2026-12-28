@@ -26,7 +26,6 @@ from .resolver import (
 from .runner import collect_coverage
 from .v8_engine import parse_v8_coverage
 
-_MAX_SOURCE_READ_BYTES = 262_144  # 256 KB cap per source file for fast repo scanning
 _ARTIFACT_SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -148,7 +147,7 @@ def discover_coverage_artifacts(repo_root: Path) -> list[Path]:
             ):
                 v8_candidates.append(full)
 
-        if v8_candidates and any(_is_v8_coverage_json(c) for c in v8_candidates[:2]):
+        if v8_candidates and any(_is_v8_coverage_json(c) for c in v8_candidates):
             v8_dirs.append(cur)
 
     # Avoid double-counting siblings in the exact same coverage directory:
@@ -176,15 +175,27 @@ def discover_coverage_artifacts(repo_root: Path) -> list[Path]:
     return sorted(chosen)
 
 
-def _read_bounded_str(path_str: str) -> str:
+def _read_source_str(
+    path_str: str,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[str, bool]:
+    """Read a source file completely (or up to max_bytes), returning (text, was_truncated)."""
     try:
         with open(path_str, "rb") as fh:
-            raw = fh.read(_MAX_SOURCE_READ_BYTES)
+            if max_bytes is None:
+                raw = fh.read()
+                truncated = False
+            else:
+                raw = fh.read(max_bytes + 1)
+                truncated = len(raw) > max_bytes
+                if truncated:
+                    raw = raw[:max_bytes]
         if raw.startswith(b"\xef\xbb\xbf"):
             raw = raw[3:]
-        return raw.decode("utf-8", errors="replace")
+        return (raw.decode("utf-8", errors="replace"), truncated)
     except OSError:
-        return ""
+        return ("", False)
 
 
 def analyze_repository(
@@ -195,6 +206,7 @@ def analyze_repository(
     run_tests: bool = False,
     timeout_seconds: float = 300.0,
     test_runner: str | None = None,
+    max_source_bytes: int | None = None,
 ) -> CoverageReport:
     """Analyze a TS/JS repository combining runtime coverage artifacts (if any) and static reachability.
 
@@ -233,6 +245,7 @@ def analyze_repository(
 
     raw_imports: dict[str, list[str]] = {}
     raw_reexports: dict[str, list[str]] = {}
+    warnings: list[str] = []
 
     root_str = str(root)
     for rel_path in sorted(all_ts_js_files):
@@ -245,8 +258,30 @@ def analyze_repository(
             non_exec_files[rel_path] = "type_declaration"
             continue
 
-        source = _read_bounded_str(os.path.join(root_str, rel_path))
-        role, reason = classify_ts_js_file(rel_path, source=source)
+        source, was_truncated = _read_source_str(
+            os.path.join(root_str, rel_path), max_bytes=max_source_bytes
+        )
+        if was_truncated and max_source_bytes is not None:
+            warnings.append(
+                f"source_read_truncated: {rel_path} exceeded max_source_bytes ({max_source_bytes} bytes)"
+            )
+
+        imps, reexps = extract_import_and_reexport_specifiers(source)
+        imp_set = set(imps)
+
+        if role_hint == "test":
+            test_files.add(rel_path)
+            for h in detect_test_harnesses(rel_path, source, imported_specifiers=imp_set):
+                harnesses.add(h)
+            if imps:
+                raw_imports[rel_path] = imps
+            if reexps:
+                raw_reexports[rel_path] = reexps
+            continue
+
+        role, reason = classify_ts_js_file(
+            rel_path, source=source, imported_specifiers=imp_set
+        )
 
         if role == "non_production":
             non_prod_files.add(rel_path)
@@ -255,7 +290,6 @@ def analyze_repository(
             non_exec_files[rel_path] = reason or "non_executable"
             if reason == "barrel_reexport":
                 barrel_files.add(rel_path)
-                imps, reexps = extract_import_and_reexport_specifiers(source)
                 if imps:
                     raw_imports[rel_path] = imps
                 if reexps:
@@ -263,9 +297,8 @@ def analyze_repository(
             continue
         if role == "test":
             test_files.add(rel_path)
-            for h in detect_test_harnesses(rel_path, source):
+            for h in detect_test_harnesses(rel_path, source, imported_specifiers=imp_set):
                 harnesses.add(h)
-            imps, reexps = extract_import_and_reexport_specifiers(source)
             if imps:
                 raw_imports[rel_path] = imps
             if reexps:
@@ -273,7 +306,6 @@ def analyze_repository(
             continue
 
         prod_files.add(rel_path)
-        imps, reexps = extract_import_and_reexport_specifiers(source)
         if imps:
             raw_imports[rel_path] = imps
         if reexps:
@@ -281,6 +313,7 @@ def analyze_repository(
 
     # 3. Resolve workspace / tsconfig / package.json exports / barrel edges (zero caps)
     resolver = WorkspaceResolver(root, all_ts_js_files)
+    warnings.extend(resolver.warnings)
     resolved_imports: dict[str, list[str]] = {}
     resolved_reexports: dict[str, list[str]] = {}
 
@@ -323,12 +356,12 @@ def analyze_repository(
 
     runtime_reports: list[CoverageReport] = []
     loaded_artifact_labels: list[str] = []
-    warnings: list[str] = []
     for art_path in artifact_paths:
         try:
             rep = load_coverage_artifact(art_path, source_root=root)
         except (OSError, ValueError):
             continue
+        warnings.extend(rep.warnings)
         if rep.files:
             runtime_reports.append(rep)
             loaded_artifact_labels.append(str(art_path))

@@ -69,8 +69,7 @@ def _has_any_config(repo_root: Path, prefixes: tuple[str, ...]) -> bool:
 
 
 def _has_js_ts_test_files(repo_root: Path) -> bool:
-    """Quick bounded check for whether any TS/JS test file exists under repo_root."""
-    checked = 0
+    """Quick check for whether any TS/JS test file exists under repo_root."""
     for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
         dirnames[:] = sorted(
             d
@@ -82,12 +81,9 @@ def _has_js_ts_test_files(repo_root: Path) -> bool:
         for fname in filenames:
             if not is_ts_js_file(fname):
                 continue
-            checked += 1
             role, _ = classify_ts_js_file(f"{prefix}{fname}", source=None)
             if role == "test":
                 return True
-            if checked >= 5000:
-                return False
     return False
 
 

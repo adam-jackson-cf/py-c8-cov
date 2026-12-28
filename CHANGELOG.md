@@ -5,6 +5,17 @@ All notable changes to `py-c8-cov` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-28
+
+### Fixed
+- **Eliminate silent source read truncation (`analyzer.py`):** Removed the arbitrary 256 KiB read cap in `analyze_repository` (reading full TS/JS files by default) and added an optional `max_source_bytes: int | None = None` parameter that emits explicit `source_read_truncated` warnings whenever a file exceeds the configured cap.
+- **Surface structured warnings for config size and inheritance depth limits (`resolver.py`, `analyzer.py`):** Recorded `config_file_too_large` and `tsconfig_depth_limit` warnings on `WorkspaceResolver.warnings` and propagated them into `CoverageReport.warnings`.
+- **Reliable V8 coverage directory discovery (`analyzer.py`):** Probed all `coverage-*.json` candidates in `discover_coverage_artifacts` rather than stopping after the first 2 files, and removed the 5,000-file early-stop cap in `runner._has_js_ts_test_files`.
+- **Emit warnings on synthetic V8 source caps (`v8_engine.py`):** Recorded `v8_synthetic_source_skipped` warnings in `parse_v8_coverage` whenever `_MAX_SYNTHETIC_LINE_LEN`, `_MAX_SYNTHETIC_LINES`, or `_MAX_SYNTHETIC_SOURCE_CHARS` is triggered.
+
+### Added
+- **Content-based test-runner import classification (`paths.py`):** `classify_ts_js_file` now detects non-type imports of `vitest`, `@jest/globals`, `@playwright/test`, `node:test`, and `bun:test` so test files in unconventional directories (e.g., `qa/checks/verify.ts`) are classified as `("test", "test_runner_import")`.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

@@ -703,6 +703,9 @@ def _should_skip_v8_url(url: str, *, exclude_node_modules: bool) -> bool:
 
 def _source_from_cache_entry(
     cache_entry: dict[str, Any] | None,
+    *,
+    script_url: str = "",
+    warnings: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(cache_entry, dict):
         return (None, None)
@@ -711,17 +714,33 @@ def _source_from_cache_entry(
         return (None, None)
     line_lengths = cache_entry.get("lineLengths")
     fake_source: str | None = None
+    label = script_url or "<unknown>"
     if isinstance(line_lengths, list):
         if len(line_lengths) > _MAX_SYNTHETIC_LINES:
+            if warnings is not None:
+                warnings.append(
+                    f"v8_synthetic_source_skipped: {label} lineLengths count "
+                    f"{len(line_lengths)} exceeds cap ({_MAX_SYNTHETIC_LINES})"
+                )
             return (data, None)
         chunks: list[str] = []
         total_chars = 0
         for raw_len in line_lengths:
             length = _strict_nonneg_int(raw_len)
             if length is None or length > _MAX_SYNTHETIC_LINE_LEN:
+                if warnings is not None:
+                    warnings.append(
+                        f"v8_synthetic_source_skipped: {label} line length {raw_len!r} "
+                        f"is invalid or exceeds cap ({_MAX_SYNTHETIC_LINE_LEN})"
+                    )
                 return (data, None)
             total_chars += length + 1
             if total_chars > _MAX_SYNTHETIC_SOURCE_CHARS:
+                if warnings is not None:
+                    warnings.append(
+                        f"v8_synthetic_source_skipped: {label} total synthetic length "
+                        f"exceeds cap ({_MAX_SYNTHETIC_SOURCE_CHARS} chars)"
+                    )
                 return (data, None)
             chunks.append("." * length + "\n")
         fake_source = "".join(chunks)
@@ -801,10 +820,13 @@ def parse_v8_coverage(
 
     merged_v8 = merge_process_covs(process_covs)
     istanbul_by_path: dict[str, IstanbulFileData] = {}
+    warnings: list[str] = []
 
     for script_cov in merged_v8.result:
         cache_entry = source_map_cache.get(script_cov.url)
-        raw_sm, fake_src = _source_from_cache_entry(cache_entry)
+        raw_sm, fake_src = _source_from_cache_entry(
+            cache_entry, script_url=script_cov.url, warnings=warnings
+        )
         converter = V8ToIstanbul(
             script_cov.url,
             wrapper_length=wrapper_length,
@@ -836,6 +858,7 @@ def parse_v8_coverage(
         mode="runtime",
         source_root=source_root,
         artifacts=(str(target),),
+        warnings=tuple(warnings),
     )
     report.recompute_summary()
     return report

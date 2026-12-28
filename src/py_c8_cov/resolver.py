@@ -43,18 +43,18 @@ _DIST_PREFIXES: tuple[str, ...] = (
     "types/",
 )
 
-# Fast line-anchored & literal-prefix import/re-export extraction
-_STATIC_IMPORT_RE = re.compile(
-    r"""^[ \t]*import[ \t]+(?:type[ \t]+)?(?:(?:\*(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?|\{[^}]{0,8000}\}|[A-Za-z_$][\w$]*(?:[ \t]*,[ \t]*(?:\{[^}]{0,8000}\}|\*[ \t]+as[ \t]+[A-Za-z_$][\w$]*))?)\s+from[ \t]+)?['"]([^'"]+)['"]""",
-    re.MULTILINE,
+# Fast literal-prefix import/re-export extraction (enables C Boyer-Moore skipping)
+_IMPORT_COMBINED_RE = re.compile(
+    r"""import(?:[ \t]+(?:type[ \t]+)?(?:(?:\*(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?|\{[^}]{0,8000}\}|[A-Za-z_$][\w$]*(?:[ \t]*,[ \t]*(?:\{[^}]{0,8000}\}|\*[ \t]+as[ \t]+[A-Za-z_$][\w$]*))?)\s+from[ \t]+)?['"]([^'"]+)['"]|\s*\(\s*['"]([^'"]+)['"]\s*[,)])"""
 )
-_STATIC_REEXPORT_RE = re.compile(
-    r"""^[ \t]*export[ \t]+(?:type[ \t]+)?(?:\*(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?|\{[^}]{0,8000}\})\s+from[ \t]+['"]([^'"]+)['"]""",
-    re.MULTILINE,
+_STATIC_REEXPORT_LIT_RE = re.compile(
+    r"""export[ \t]+(?:type[ \t]+)?(?:\*(?:[ \t]+as[ \t]+[A-Za-z_$][\w$]*)?|\{[^}]{0,8000}\})\s+from[ \t]+['"]([^'"]+)['"]"""
 )
-_DYN_IMPORT_CALL_RE = re.compile(r"""import\s*\(\s*['"]([^'"]+)['"]\s*[,)]""")
 _DYN_REQUIRE_CALL_RE = re.compile(r"""require(?:\.resolve)?\s*\(\s*['"]([^'"]+)['"]\s*[,)]""")
 _DYN_MOCK_CALL_RE = re.compile(r"""(?:(?:vi|jest)\.mock|mock\.module)\s*\(\s*['"]([^'"]+)['"]\s*[,)]""")
+_SAME_DIR_TEST_SUFFIX_RE = re.compile(
+    r"(?:\.(?:test|spec|e2e|e2e-spec|integration|integration-test|unit|test-d)|-(?:test|spec))\.[cm]?[jt]sx?$"
+)
 
 
 def strip_jsonc(text: str) -> str:
@@ -316,6 +316,8 @@ def _read_bounded_config_text(
     resolved_root: Path,
     *,
     allowed_rel_files: frozenset[str] | None = None,
+    max_bytes: int = _MAX_CONFIG_FILE_BYTES,
+    warnings: list[str] | None = None,
 ) -> tuple[Path, str] | None:
     """Safely read a bounded in-repo config file after checking containment and allowlist."""
     resolved = _resolve_safe_in_repo(target, resolved_root, expect_file=True)
@@ -329,10 +331,14 @@ def _read_bounded_config_text(
         return None
     try:
         with resolved.open("rb") as fh:
-            raw = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
+            raw = fh.read(max_bytes + 1)
     except OSError:
         return None
-    if len(raw) > _MAX_CONFIG_FILE_BYTES:
+    if len(raw) > max_bytes:
+        if warnings is not None:
+            warnings.append(
+                f"config_file_too_large: {rel} exceeded {max_bytes} bytes and was skipped"
+            )
         return None
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
@@ -408,14 +414,29 @@ def _load_tsconfig_recursive(
     visited: set[Path],
     *,
     allowed_rel_files: frozenset[str] | None = None,
+    max_config_bytes: int = _MAX_CONFIG_FILE_BYTES,
+    max_depth: int = _MAX_TSCONFIG_EXTENDS_DEPTH,
+    warnings: list[str] | None = None,
     _depth: int = 0,
 ) -> tuple[str | None, dict[str, list[str]]]:
     """Load baseUrl and paths from tsconfig/jsconfig following `extends` and `references` strictly inside repo_root."""
-    if _depth > _MAX_TSCONFIG_EXTENDS_DEPTH:
-        return (None, {})
     resolved_root = repo_root.resolve()
+    if _depth > max_depth:
+        if warnings is not None:
+            try:
+                label = cfg_path.resolve().relative_to(resolved_root).as_posix()
+            except (OSError, ValueError):
+                label = str(cfg_path)
+            warnings.append(
+                f"tsconfig_depth_limit: {label} exceeded max inheritance depth ({max_depth})"
+            )
+        return (None, {})
     loaded = _read_bounded_config_text(
-        cfg_path, resolved_root, allowed_rel_files=allowed_rel_files
+        cfg_path,
+        resolved_root,
+        allowed_rel_files=allowed_rel_files,
+        max_bytes=max_config_bytes,
+        warnings=warnings,
     )
     if loaded is None:
         return (None, {})
@@ -449,6 +470,9 @@ def _load_tsconfig_recursive(
                     resolved_root,
                     visited,
                     allowed_rel_files=allowed_rel_files,
+                    max_config_bytes=max_config_bytes,
+                    max_depth=max_depth,
+                    warnings=warnings,
                     _depth=_depth + 1,
                 )
                 if p_base is not None:
@@ -474,6 +498,9 @@ def _load_tsconfig_recursive(
                     resolved_root,
                     visited,
                     allowed_rel_files=allowed_rel_files,
+                    max_config_bytes=max_config_bytes,
+                    max_depth=max_depth,
+                    warnings=warnings,
                     _depth=_depth + 1,
                 )
                 if base_url is None and r_base is not None:
@@ -520,6 +547,8 @@ class WorkspaceResolver:
         *,
         allowed_config_files: Iterable[str] | None = None,
         load_disk_manifests: bool = True,
+        max_config_bytes: int = _MAX_CONFIG_FILE_BYTES,
+        max_extends_depth: int = _MAX_TSCONFIG_EXTENDS_DEPTH,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.all_files = all_files
@@ -527,11 +556,18 @@ class WorkspaceResolver:
             allowed_config_files
         )
         self._load_disk_manifests = load_disk_manifests
+        self._max_config_bytes = max_config_bytes
+        self._max_extends_depth = max_extends_depth
+        self.warnings: list[str] = []
         self.packages_by_name: dict[str, WorkspacePackage] = {}
         self.packages_by_dir: dict[str, WorkspacePackage] = {}
         self.tsconfigs_by_dir: dict[str, TsConfigPaths] = {}
         self._resolve_cache: dict[tuple[str, str], str | None] = {}
         self._index_workspace()
+
+    def _add_warning(self, msg: str) -> None:
+        if msg not in self.warnings:
+            self.warnings.append(msg)
 
     def _index_workspace(self) -> None:
         if not self._load_disk_manifests:
@@ -545,9 +581,15 @@ class WorkspaceResolver:
 
         # Check root package.json workspaces and pnpm-workspace.yaml (strictly contained & bounded)
         workspace_globs: list[str] = []
+        root_warnings: list[str] = []
         root_pkg_loaded = _read_bounded_config_text(
-            self.repo_root / "package.json", self.repo_root
+            self.repo_root / "package.json",
+            self.repo_root,
+            max_bytes=self._max_config_bytes,
+            warnings=root_warnings,
         )
+        for w in root_warnings:
+            self._add_warning(w)
         if root_pkg_loaded is not None:
             try:
                 data = json.loads(root_pkg_loaded[1])
@@ -562,9 +604,15 @@ class WorkspaceResolver:
             except ValueError:
                 pass
 
+        pnpm_warnings: list[str] = []
         pnpm_loaded = _read_bounded_config_text(
-            self.repo_root / "pnpm-workspace.yaml", self.repo_root
+            self.repo_root / "pnpm-workspace.yaml",
+            self.repo_root,
+            max_bytes=self._max_config_bytes,
+            warnings=pnpm_warnings,
         )
+        for w in pnpm_warnings:
+            self._add_warning(w)
         if pnpm_loaded is not None:
             workspace_globs.extend(parse_pnpm_workspace_yaml(pnpm_loaded[1]))
 
@@ -693,11 +741,16 @@ class WorkspaceResolver:
         safe_dir = _resolve_safe_in_repo(pkg_dir, self.repo_root, expect_file=False)
         if safe_dir is None:
             return
+        pkg_warnings: list[str] = []
         loaded = _read_bounded_config_text(
             safe_dir / "package.json",
             self.repo_root,
             allowed_rel_files=self._allowed_config_files,
+            max_bytes=self._max_config_bytes,
+            warnings=pkg_warnings,
         )
+        for w in pkg_warnings:
+            self._add_warning(w)
         if loaded is None:
             return
         try:
@@ -737,12 +790,18 @@ class WorkspaceResolver:
                 rel_dir = ""
         except ValueError:
             return
+        ts_warnings: list[str] = []
         base_url, paths = _load_tsconfig_recursive(
             cfg_path,
             self.repo_root,
             set(),
             allowed_rel_files=self._allowed_config_files,
+            max_config_bytes=self._max_config_bytes,
+            max_depth=self._max_extends_depth,
+            warnings=ts_warnings,
         )
+        for w in ts_warnings:
+            self._add_warning(w)
         if base_url is not None or paths:
             self.tsconfigs_by_dir[rel_dir] = TsConfigPaths(
                 config_dir=rel_dir,
@@ -1007,38 +1066,37 @@ def extract_import_and_reexport_specifiers(
     imports: list[str] = []
     seen_imp: set[str] = set()
 
-    if "import " in cleaned or "import\t" in cleaned or "import{" in cleaned or "import*" in cleaned:
-        for m in _STATIC_IMPORT_RE.finditer(cleaned):
-            spec = m.group(1)
-            if spec not in seen_imp:
-                seen_imp.add(spec)
-                imports.append(spec)
+    for m in _IMPORT_COMBINED_RE.finditer(cleaned):
+        static_spec = m.group(1)
+        if static_spec is not None:
+            pos = m.start()
+            nl = cleaned.rfind("\n", 0, pos)
+            prefix = cleaned[nl + 1 : pos]
+            if (not prefix or not prefix.strip(" \t")) and static_spec not in seen_imp:
+                seen_imp.add(static_spec)
+                imports.append(static_spec)
+        else:
+            dyn_spec = m.group(2)
+            if dyn_spec is not None and dyn_spec not in seen_imp:
+                seen_imp.add(dyn_spec)
+                imports.append(dyn_spec)
 
-    if "from" in cleaned and (
-        "export *" in cleaned
-        or "export {" in cleaned
-        or "export type *" in cleaned
-        or "export type {" in cleaned
-        or "export\t" in cleaned
-    ):
-        for m in _STATIC_REEXPORT_RE.finditer(cleaned):
+    for m in _STATIC_REEXPORT_LIT_RE.finditer(cleaned):
+        pos = m.start()
+        nl = cleaned.rfind("\n", 0, pos)
+        prefix = cleaned[nl + 1 : pos]
+        if not prefix or not prefix.strip(" \t"):
             spec = m.group(1)
             if spec not in seen_re:
                 seen_re.add(spec)
                 reexports.append(spec)
 
-    if "import(" in cleaned:
-        for m in _DYN_IMPORT_CALL_RE.finditer(cleaned):
-            spec = m.group(1)
-            if spec not in seen_imp:
-                seen_imp.add(spec)
-                imports.append(spec)
-    if "require(" in cleaned or "require.resolve(" in cleaned:
-        for m in _DYN_REQUIRE_CALL_RE.finditer(cleaned):
-            spec = m.group(1)
-            if spec not in seen_imp:
-                seen_imp.add(spec)
-                imports.append(spec)
+    for m in _DYN_REQUIRE_CALL_RE.finditer(cleaned):
+        spec = m.group(1)
+        if spec not in seen_imp:
+            seen_imp.add(spec)
+            imports.append(spec)
+
     if ".mock(" in cleaned or "mock.module(" in cleaned:
         for m in _DYN_MOCK_CALL_RE.finditer(cleaned):
             spec = m.group(1)
@@ -1082,70 +1140,103 @@ def compute_static_reachability(
         barrel_cache[start] = reached
         return reached
 
-    # Track best reachability rank and contributing tests per prod file
-    rank_order: dict[ReachabilityKind, int] = {
-        "direct": 0,
-        "barrel": 1,
-        "transitive": 2,
-        "same_dir": 3,
-        "unreached": 4,
-    }
-    best_kind: dict[str, ReachabilityKind] = {p: "unreached" for p in prod_files}
+    # Track best reachability rank (0=direct, 1=barrel, 2=transitive, 3=same_dir, 4=unreached)
+    rank_to_kind: tuple[ReachabilityKind, ...] = (
+        "direct",
+        "barrel",
+        "transitive",
+        "same_dir",
+        "unreached",
+    )
+    best_rank: dict[str, int] = dict.fromkeys(prod_files, 4)
     linked_tests: dict[str, set[str]] = {p: set() for p in prod_files}
 
-    def record(prod_path: str, kind: ReachabilityKind, test_path: str) -> None:
-        if prod_path not in prod_files:
-            return
-        if rank_order[kind] < rank_order[best_kind[prod_path]]:
-            best_kind[prod_path] = kind
-        linked_tests[prod_path].add(test_path)
+    # Precompute bounded transitive closure from any prod node (depth 1..max_transitive_depth - 1)
+    # so shared utilities (e.g. lifecycle.ts) are traversed once instead of once per test file.
+    transitive_cache: dict[str, tuple[str, ...]] = {}
 
-    # 1. Direct imports, barrel expansions, and bounded transitive traversal from every test
+    def expand_transitive(start: str) -> tuple[str, ...]:
+        cached = transitive_cache.get(start)
+        if cached is not None:
+            return cached
+        if max_transitive_depth <= 1:
+            transitive_cache[start] = ()
+            return ()
+        reached: list[str] = []
+        visited_t: set[str] = {start}
+        queue_t: deque[tuple[str, int]] = deque([(start, 1)])
+        while queue_t:
+            node, depth = queue_t.popleft()
+            next_depth = depth + 1
+            for nxt in file_imports.get(node, ()):
+                if nxt in visited_t:
+                    continue
+                visited_t.add(nxt)
+                if nxt in prod_files:
+                    reached.append(nxt)
+                    if next_depth < max_transitive_depth:
+                        queue_t.append((nxt, next_depth))
+                    if nxt in file_reexports:
+                        for re_target in expand_barrel(nxt):
+                            if re_target not in visited_t:
+                                visited_t.add(re_target)
+                                reached.append(re_target)
+                                if next_depth < max_transitive_depth:
+                                    queue_t.append((re_target, next_depth))
+                elif nxt in barrel_files or nxt in file_reexports:
+                    for re_target in expand_barrel(nxt):
+                        if re_target not in visited_t:
+                            visited_t.add(re_target)
+                            reached.append(re_target)
+                            if next_depth < max_transitive_depth:
+                                queue_t.append((re_target, next_depth))
+        result = tuple(reached)
+        transitive_cache[start] = result
+        return result
+
+    # 1. Direct imports and barrel expansions from every test
+    frontier_tests: dict[str, set[str]] = {}
     for test_path in sorted(test_files):
-        direct_targets = file_imports.get(test_path, [])
-        frontier: list[str] = []
-
+        direct_targets = file_imports.get(test_path, ())
         for target in direct_targets:
             if target in prod_files:
-                record(target, "direct", test_path)
-                frontier.append(target)
+                best_rank[target] = 0
+                linked_tests[target].add(test_path)
+                ft = frontier_tests.get(target)
+                if ft is None:
+                    frontier_tests[target] = {test_path}
+                else:
+                    ft.add(test_path)
                 # Also follow any re-exports emitted by a hybrid prod+reexport module
                 if target in file_reexports:
                     for re_target in expand_barrel(target):
                         if re_target != target:
-                            record(re_target, "barrel", test_path)
-                            frontier.append(re_target)
+                            if best_rank[re_target] > 1:
+                                best_rank[re_target] = 1
+                            linked_tests[re_target].add(test_path)
+                            ft_re = frontier_tests.get(re_target)
+                            if ft_re is None:
+                                frontier_tests[re_target] = {test_path}
+                            else:
+                                ft_re.add(test_path)
             elif target in barrel_files or target in file_reexports:
                 for re_target in expand_barrel(target):
-                    record(re_target, "barrel", test_path)
-                    frontier.append(re_target)
+                    if best_rank[re_target] > 1:
+                        best_rank[re_target] = 1
+                    linked_tests[re_target].add(test_path)
+                    ft_re = frontier_tests.get(re_target)
+                    if ft_re is None:
+                        frontier_tests[re_target] = {test_path}
+                    else:
+                        ft_re.add(test_path)
 
-        # Bounded transitive import closure (depth 1..max_transitive_depth)
-        visited_trans: set[str] = set(frontier)
-        queue_t: deque[tuple[str, int]] = deque((node, 1) for node in frontier)
-        while queue_t:
-            node, depth = queue_t.popleft()
-            if depth >= max_transitive_depth:
-                continue
-            for nxt in file_imports.get(node, ()):
-                if nxt in visited_trans:
-                    continue
-                visited_trans.add(nxt)
-                if nxt in prod_files:
-                    record(nxt, "transitive", test_path)
-                    queue_t.append((nxt, depth + 1))
-                    if nxt in file_reexports:
-                        for re_target in expand_barrel(nxt):
-                            if re_target not in visited_trans:
-                                visited_trans.add(re_target)
-                                record(re_target, "transitive", test_path)
-                                queue_t.append((re_target, depth + 1))
-                elif nxt in barrel_files or nxt in file_reexports:
-                    for re_target in expand_barrel(nxt):
-                        if re_target not in visited_trans:
-                            visited_trans.add(re_target)
-                            record(re_target, "transitive", test_path)
-                            queue_t.append((re_target, depth + 1))
+    # 1b. Bounded transitive import closure (depth 1..max_transitive_depth) via bulk set.update
+    if max_transitive_depth > 1:
+        for node, node_tests in frontier_tests.items():
+            for nxt in expand_transitive(node):
+                if best_rank[nxt] > 2:
+                    best_rank[nxt] = 2
+                linked_tests[nxt].update(node_tests)
 
     # 2. Same-directory / co-located stem fallback (strictly scoped to same dir or sibling __tests__/)
     tests_by_dir: dict[str, list[str]] = {}
@@ -1163,24 +1254,24 @@ def compute_static_reachability(
             tests_by_dir.setdefault(gp, []).append(t)
 
     for prod_path in prod_files:
-        if best_kind[prod_path] != "unreached":
+        if best_rank[prod_path] != 4:
             continue
         p_posix = PurePosixPath(prod_path)
         p_dir = p_posix.parent.as_posix()
         if p_dir == ".":
             p_dir = ""
         p_stem = p_posix.stem.lower()
+        if p_stem in ("index", "types", "constants", "utils"):
+            continue
         for cand_test in tests_by_dir.get(p_dir, ()):
             t_stem = PurePosixPath(cand_test).name.lower()
-            t_base = re.sub(
-                r"(?:\.(?:test|spec|e2e|e2e-spec|integration|integration-test|unit|test-d)|-(?:test|spec))\.[cm]?[jt]sx?$",
-                "",
-                t_stem,
-            )
-            if t_base == p_stem and p_stem not in ("index", "types", "constants", "utils"):
-                record(prod_path, "same_dir", cand_test)
+            t_base = _SAME_DIR_TEST_SUFFIX_RE.sub("", t_stem)
+            if t_base == p_stem:
+                if best_rank[prod_path] > 3:
+                    best_rank[prod_path] = 3
+                linked_tests[prod_path].add(cand_test)
 
     return {
-        p: (best_kind[p], tuple(sorted(linked_tests[p])))
+        p: (rank_to_kind[best_rank[p]], tuple(sorted(linked_tests[p])))
         for p in sorted(prod_files)
     }

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -271,26 +271,121 @@ def _posix_join(base: str, rel: str) -> str:
     return norm.lstrip("/")
 
 
+_MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB cap for manifest/tsconfig reads
+_MAX_TSCONFIG_EXTENDS_DEPTH = 16
+
+
+def _resolve_safe_in_repo(
+    target: Path,
+    resolved_root: Path,
+    *,
+    expect_file: bool = True,
+) -> Path | None:
+    """Resolve `target` strictly inside `resolved_root` without traversing any symlinks."""
+    try:
+        if target.is_symlink():
+            return None
+        # Check intermediate path segments under resolved_root for symlinks
+        probe = target if target.is_absolute() else (resolved_root / target)
+        cur = probe
+        # Walk up until we reach resolved_root or filesystem root
+        for _ in range(128):
+            if cur == resolved_root:
+                break
+            if cur.is_symlink():
+                return None
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        resolved = probe.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(resolved_root):
+        return None
+    if expect_file:
+        return resolved if resolved.is_file() else None
+    return resolved if resolved.is_dir() else None
+
+
+def _read_bounded_config_text(
+    target: Path,
+    resolved_root: Path,
+    *,
+    allowed_rel_files: frozenset[str] | None = None,
+) -> tuple[Path, str] | None:
+    """Safely read a bounded in-repo config file after checking containment and allowlist."""
+    resolved = _resolve_safe_in_repo(target, resolved_root, expect_file=True)
+    if resolved is None:
+        return None
+    try:
+        rel = resolved.relative_to(resolved_root).as_posix()
+    except ValueError:
+        return None
+    if allowed_rel_files is not None and rel not in allowed_rel_files:
+        return None
+    try:
+        with resolved.open("rb") as fh:
+            raw = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _MAX_CONFIG_FILE_BYTES:
+        return None
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return (resolved, raw.decode("utf-8", errors="replace"))
+
+
+def _normalize_allowed_config_files(
+    allowed: Iterable[str] | None,
+) -> frozenset[str] | None:
+    if allowed is None:
+        return None
+    normalized: set[str] = set()
+    for item in allowed:
+        cleaned = str(item).replace("\\", "/").strip()
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if not cleaned or cleaned.startswith("/"):
+            continue
+        parts = cleaned.split("/")
+        if ".." in parts:
+            continue
+        normalized.add(PurePosixPath(cleaned).as_posix())
+    return frozenset(normalized)
+
+
 def _load_tsconfig_recursive(
     cfg_path: Path,
     repo_root: Path,
     visited: set[Path],
+    *,
+    allowed_rel_files: frozenset[str] | None = None,
+    _depth: int = 0,
 ) -> tuple[str | None, dict[str, list[str]]]:
-    """Load baseUrl and paths from tsconfig.json following `extends` chains."""
-    resolved = cfg_path.resolve()
-    if resolved in visited or not resolved.is_file():
+    """Load baseUrl and paths from tsconfig.json following `extends` chains strictly inside repo_root."""
+    if _depth > _MAX_TSCONFIG_EXTENDS_DEPTH:
+        return (None, {})
+    resolved_root = repo_root.resolve()
+    loaded = _read_bounded_config_text(
+        cfg_path, resolved_root, allowed_rel_files=allowed_rel_files
+    )
+    if loaded is None:
+        return (None, {})
+    resolved, raw_text = loaded
+    if resolved in visited:
         return (None, {})
     visited.add(resolved)
 
     try:
-        data = parse_jsonc(resolved.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
+        data = parse_jsonc(raw_text)
+    except ValueError:
         return (None, {})
 
     base_url: str | None = None
     paths: dict[str, list[str]] = {}
 
-    # Follow `extends` (string or list of strings in TS 5+)
+    # Follow `extends` (string or list of strings in TS 5+), strictly contained within repo_root
     extends_val = data.get("extends")
     extends_list: list[str] = []
     if isinstance(extends_val, str):
@@ -300,20 +395,42 @@ def _load_tsconfig_recursive(
 
     for ext in extends_list:
         if ext.startswith("."):
-            parent_cfg = resolved.parent / ext
-            if not parent_cfg.is_file() and parent_cfg.with_suffix(".json").is_file():
-                parent_cfg = parent_cfg.with_suffix(".json")
-            elif parent_cfg.is_dir() and (parent_cfg / "tsconfig.json").is_file():
-                parent_cfg = parent_cfg / "tsconfig.json"
-            p_base, p_paths = _load_tsconfig_recursive(parent_cfg, repo_root, visited)
-            if p_base is not None:
-                base_url = p_base
-            paths.update(p_paths)
+            candidate = resolved.parent / ext
+            parent_cfg: Path | None = None
+            if _resolve_safe_in_repo(candidate, resolved_root, expect_file=True) is not None:
+                parent_cfg = candidate
+            elif (
+                _resolve_safe_in_repo(
+                    candidate.with_suffix(".json"), resolved_root, expect_file=True
+                )
+                is not None
+            ):
+                parent_cfg = candidate.with_suffix(".json")
+            elif (
+                _resolve_safe_in_repo(candidate, resolved_root, expect_file=False) is not None
+                and _resolve_safe_in_repo(
+                    candidate / "tsconfig.json", resolved_root, expect_file=True
+                )
+                is not None
+            ):
+                parent_cfg = candidate / "tsconfig.json"
+
+            if parent_cfg is not None:
+                p_base, p_paths = _load_tsconfig_recursive(
+                    parent_cfg,
+                    resolved_root,
+                    visited,
+                    allowed_rel_files=allowed_rel_files,
+                    _depth=_depth + 1,
+                )
+                if p_base is not None:
+                    base_url = p_base
+                paths.update(p_paths)
 
     compiler_opts = data.get("compilerOptions")
     if isinstance(compiler_opts, dict):
         try:
-            cfg_rel_dir = resolved.parent.relative_to(repo_root.resolve()).as_posix()
+            cfg_rel_dir = resolved.parent.relative_to(resolved_root).as_posix()
             if cfg_rel_dir == ".":
                 cfg_rel_dir = ""
         except ValueError:
@@ -342,9 +459,20 @@ def _load_tsconfig_recursive(
 class WorkspaceResolver:
     """Fast TS/JS module resolver backed by in-memory file set, package.json, and tsconfig."""
 
-    def __init__(self, repo_root: Path, all_files: set[str]) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        all_files: set[str],
+        *,
+        allowed_config_files: Iterable[str] | None = None,
+        load_disk_manifests: bool = True,
+    ) -> None:
         self.repo_root = repo_root.resolve()
         self.all_files = all_files
+        self._allowed_config_files: frozenset[str] | None = _normalize_allowed_config_files(
+            allowed_config_files
+        )
+        self._load_disk_manifests = load_disk_manifests
         self.packages_by_name: dict[str, WorkspacePackage] = {}
         self.packages_by_dir: dict[str, WorkspacePackage] = {}
         self.tsconfigs_by_dir: dict[str, TsConfigPaths] = {}
@@ -352,66 +480,110 @@ class WorkspaceResolver:
         self._index_workspace()
 
     def _index_workspace(self) -> None:
+        if not self._load_disk_manifests:
+            return
+
+        if self._allowed_config_files is not None:
+            self._index_from_allowlist(self._allowed_config_files)
+            return
+
         pkg_dirs: set[Path] = {self.repo_root}
 
-        # Check root package.json workspaces and pnpm-workspace.yaml
-        root_pkg = self.repo_root / "package.json"
+        # Check root package.json workspaces and pnpm-workspace.yaml (strictly contained & bounded)
         workspace_globs: list[str] = []
-        if root_pkg.is_file():
+        root_pkg_loaded = _read_bounded_config_text(
+            self.repo_root / "package.json", self.repo_root
+        )
+        if root_pkg_loaded is not None:
             try:
-                data = json.loads(root_pkg.read_text(encoding="utf-8", errors="replace"))
-                ws = data.get("workspaces")
-                if isinstance(ws, list):
-                    workspace_globs.extend(str(g) for g in ws if isinstance(g, str))
-                elif isinstance(ws, dict) and isinstance(ws.get("packages"), list):
-                    workspace_globs.extend(
-                        str(g) for g in ws["packages"] if isinstance(g, str)
-                    )
-            except (OSError, ValueError):
+                data = json.loads(root_pkg_loaded[1])
+                if isinstance(data, dict):
+                    ws = data.get("workspaces")
+                    if isinstance(ws, list):
+                        workspace_globs.extend(str(g) for g in ws if isinstance(g, str))
+                    elif isinstance(ws, dict) and isinstance(ws.get("packages"), list):
+                        workspace_globs.extend(
+                            str(g) for g in ws["packages"] if isinstance(g, str)
+                        )
+            except ValueError:
                 pass
 
-        pnpm_ws = self.repo_root / "pnpm-workspace.yaml"
-        if pnpm_ws.is_file():
-            with contextlib.suppress(OSError):
-                workspace_globs.extend(
-                    parse_pnpm_workspace_yaml(
-                        pnpm_ws.read_text(encoding="utf-8", errors="replace")
-                    )
-                )
+        pnpm_loaded = _read_bounded_config_text(
+            self.repo_root / "pnpm-workspace.yaml", self.repo_root
+        )
+        if pnpm_loaded is not None:
+            workspace_globs.extend(parse_pnpm_workspace_yaml(pnpm_loaded[1]))
 
         for pat in workspace_globs:
-            pat_clean = pat.strip().rstrip("/")
+            pat_clean = pat.strip().replace("\\", "/").rstrip("/")
             while pat_clean.startswith("./"):
                 pat_clean = pat_clean[2:]
-            if not pat_clean or pat_clean in (".", "..") or pat_clean.startswith(("!", "/")):
+            pat_parts = [p for p in pat_clean.split("/") if p]
+            if (
+                not pat_clean
+                or pat_clean in (".", "..")
+                or pat_clean.startswith(("!", "/"))
+                or ".." in pat_parts
+                or any(seg in SKIP_WALK_DIRS for seg in pat_parts)
+            ):
                 continue
             try:
                 for match in self.repo_root.glob(pat_clean):
-                    if match.is_dir() and (match / "package.json").is_file():
-                        pkg_dirs.add(match.resolve())
+                    safe_dir = _resolve_safe_in_repo(match, self.repo_root, expect_file=False)
+                    if safe_dir is None:
+                        continue
+                    rel_parts = safe_dir.relative_to(self.repo_root).parts
+                    if any(seg in SKIP_WALK_DIRS for seg in rel_parts):
+                        continue
+                    if (
+                        _resolve_safe_in_repo(
+                            safe_dir / "package.json", self.repo_root, expect_file=True
+                        )
+                        is not None
+                    ):
+                        pkg_dirs.add(safe_dir)
             except ValueError:
                 continue
 
         # Also scan shallow monorepo folders (packages/, apps/, libs/, modules/, extensions/)
         for parent_name in ("packages", "apps", "libs", "modules", "extensions"):
-            parent_dir = self.repo_root / parent_name
-            if not parent_dir.is_dir():
+            parent_dir = _resolve_safe_in_repo(
+                self.repo_root / parent_name, self.repo_root, expect_file=False
+            )
+            if parent_dir is None:
                 continue
             try:
                 for entry in parent_dir.iterdir():
-                    if not entry.is_dir() or entry.name in SKIP_WALK_DIRS:
+                    if entry.name in SKIP_WALK_DIRS:
                         continue
-                    if (entry / "package.json").is_file():
-                        pkg_dirs.add(entry.resolve())
+                    safe_entry = _resolve_safe_in_repo(entry, self.repo_root, expect_file=False)
+                    if safe_entry is None:
+                        continue
+                    if (
+                        _resolve_safe_in_repo(
+                            safe_entry / "package.json", self.repo_root, expect_file=True
+                        )
+                        is not None
+                    ):
+                        pkg_dirs.add(safe_entry)
                     # One extra level for scoped dirs (e.g., packages/@scope/pkg)
                     try:
-                        for sub in entry.iterdir():
+                        for sub in safe_entry.iterdir():
+                            if sub.name in SKIP_WALK_DIRS:
+                                continue
+                            safe_sub = _resolve_safe_in_repo(
+                                sub, self.repo_root, expect_file=False
+                            )
                             if (
-                                sub.is_dir()
-                                and sub.name not in SKIP_WALK_DIRS
-                                and (sub / "package.json").is_file()
+                                safe_sub is not None
+                                and _resolve_safe_in_repo(
+                                    safe_sub / "package.json",
+                                    self.repo_root,
+                                    expect_file=True,
+                                )
+                                is not None
                             ):
-                                pkg_dirs.add(sub.resolve())
+                                pkg_dirs.add(safe_sub)
                     except OSError:
                         pass
             except OSError:
@@ -424,22 +596,57 @@ class WorkspaceResolver:
         for pkg_dir in sorted(pkg_dirs):
             for cfg_name in ("tsconfig.json", "tsconfig.base.json", "tsconfig.app.json"):
                 cfg_path = pkg_dir / cfg_name
-                if cfg_path.is_file():
+                if (
+                    _resolve_safe_in_repo(cfg_path, self.repo_root, expect_file=True)
+                    is not None
+                ):
                     self._register_tsconfig(pkg_dir, cfg_path)
                     break
 
+    def _index_from_allowlist(self, allowed: frozenset[str]) -> None:
+        """Index packages and tsconfigs exclusively from caller-vetted in-repo relative paths."""
+        pkg_dirs: set[Path] = set()
+        tsconfig_candidates: dict[str, dict[str, Path]] = {}
+
+        for rel in sorted(allowed):
+            posix = PurePosixPath(rel)
+            name = posix.name
+            parent_rel = "" if posix.parent.as_posix() == "." else posix.parent.as_posix()
+            parent_dir = self.repo_root / parent_rel if parent_rel else self.repo_root
+            if name == "package.json":
+                pkg_dirs.add(parent_dir)
+            elif name in ("tsconfig.json", "tsconfig.base.json", "tsconfig.app.json"):
+                tsconfig_candidates.setdefault(parent_rel, {})[name] = self.repo_root / rel
+
+        for pkg_dir in sorted(pkg_dirs):
+            self._register_package_dir(pkg_dir)
+
+        for parent_rel, by_name in sorted(tsconfig_candidates.items()):
+            parent_dir = self.repo_root / parent_rel if parent_rel else self.repo_root
+            for cfg_name in ("tsconfig.json", "tsconfig.base.json", "tsconfig.app.json"):
+                if cfg_name in by_name:
+                    self._register_tsconfig(parent_dir, by_name[cfg_name])
+                    break
+
     def _register_package_dir(self, pkg_dir: Path) -> None:
-        pkg_file = pkg_dir / "package.json"
-        if not pkg_file.is_file():
+        safe_dir = _resolve_safe_in_repo(pkg_dir, self.repo_root, expect_file=False)
+        if safe_dir is None:
+            return
+        loaded = _read_bounded_config_text(
+            safe_dir / "package.json",
+            self.repo_root,
+            allowed_rel_files=self._allowed_config_files,
+        )
+        if loaded is None:
             return
         try:
-            data = json.loads(pkg_file.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError):
+            data = json.loads(loaded[1])
+        except ValueError:
             return
         if not isinstance(data, dict):
             return
         try:
-            rel_dir = pkg_dir.relative_to(self.repo_root).as_posix()
+            rel_dir = safe_dir.relative_to(self.repo_root).as_posix()
             if rel_dir == ".":
                 rel_dir = ""
         except ValueError:
@@ -460,13 +667,21 @@ class WorkspaceResolver:
             self.packages_by_name[name] = pkg
 
     def _register_tsconfig(self, pkg_dir: Path, cfg_path: Path) -> None:
+        safe_dir = _resolve_safe_in_repo(pkg_dir, self.repo_root, expect_file=False)
+        if safe_dir is None:
+            return
         try:
-            rel_dir = pkg_dir.relative_to(self.repo_root).as_posix()
+            rel_dir = safe_dir.relative_to(self.repo_root).as_posix()
             if rel_dir == ".":
                 rel_dir = ""
         except ValueError:
             return
-        base_url, paths = _load_tsconfig_recursive(cfg_path, self.repo_root, set())
+        base_url, paths = _load_tsconfig_recursive(
+            cfg_path,
+            self.repo_root,
+            set(),
+            allowed_rel_files=self._allowed_config_files,
+        )
         if base_url is not None or paths:
             self.tsconfigs_by_dir[rel_dir] = TsConfigPaths(
                 config_dir=rel_dir,

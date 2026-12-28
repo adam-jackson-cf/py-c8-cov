@@ -5,6 +5,14 @@ All notable changes to `py-c8-cov` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-28
+
+### Added
+- **Caller-vetted manifest allowlist in `WorkspaceResolver` (`resolver.py`):** Added optional `allowed_config_files: Iterable[str] | None = None` and `load_disk_manifests: bool = True` keyword arguments so consumers with centralized gitignore/exclusion walkers (such as `enaible-analyzers`) can restrict manifest/tsconfig loading strictly to vetted in-repo paths or resolve purely from `all_files` without disk reads.
+
+### Fixed
+- **Strict `WorkspaceResolver` containment & bounded reads (`resolver.py`):** Enforced non-symlink + `resolve(strict=True).is_relative_to(repo_root)` containment and 2 MiB bounded reads BEFORE reading any file in `_load_tsconfig_recursive` (blocking `"extends": "../outside_tsconfig.json"` and symlink escapes), `_index_workspace` (rejecting `..`/symlink/excluded workspace globs), and `_register_package_dir`.
+
 ## [0.1.3] - 2026-12-28
 
 ### Fixed

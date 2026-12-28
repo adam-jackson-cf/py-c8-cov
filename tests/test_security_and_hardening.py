@@ -10,6 +10,7 @@ import pytest
 from py_c8_cov import (
     IstanbulFileData,
     SourceMapV3,
+    WorkspaceResolver,
     discover_coverage_artifacts,
     normalize_coverage_path,
     parse_istanbul_json,
@@ -646,3 +647,116 @@ def test_merge_script_covs_drops_empty_and_degenerate_ranges() -> None:
     assert [(r.start_offset, r.end_offset, r.count) for r in multi.functions[0].ranges] == [
         (10, 40, 4)
     ]
+
+
+# --- v0.1.4 WorkspaceResolver containment & manifest allowlist tests ---
+
+
+def test_workspace_resolver_blocks_tsconfig_extends_traversal_and_symlinks(tmp_path: Path) -> None:
+    """tsconfig.json extending ../outside_tsconfig.json or symlinked configs must never be read."""
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    (repo / "src").mkdir(parents=True)
+    outside.mkdir()
+
+    # Outside tsconfig with path alias that must NEVER be loaded
+    outside_ts = outside / "outside_tsconfig.json"
+    outside_ts.write_text(
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {"@leaked/*": ["../repo/src/*"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Repo tsconfig attempting traversal via `extends`
+    (repo / "tsconfig.json").write_text(
+        json.dumps(
+            {
+                "extends": "../outside/outside_tsconfig.json",
+                "compilerOptions": {
+                    "paths": {"@safe/*": ["src/*"]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Symlinked package dir & symlinked package.json pointing outside
+    outside_pkg_dir = outside / "ext_pkg"
+    outside_pkg_dir.mkdir()
+    (outside_pkg_dir / "package.json").write_text(
+        json.dumps({"name": "@leaked/pkg", "main": "./index.ts"}),
+        encoding="utf-8",
+    )
+    (repo / "packages").mkdir()
+    (repo / "packages" / "escaped_dir").symlink_to(outside_pkg_dir, target_is_directory=True)
+    (repo / "packages" / "sym_pkg").mkdir()
+    (repo / "packages" / "sym_pkg" / "package.json").symlink_to(outside_pkg_dir / "package.json")
+
+    # Root package.json with traversal workspace glob
+    (repo / "package.json").write_text(
+        json.dumps({"name": "root", "workspaces": ["../outside/*", "packages/*"]}),
+        encoding="utf-8",
+    )
+
+    (repo / "src" / "target.ts").write_text("export const ok = 1;\n", encoding="utf-8")
+
+    resolver = WorkspaceResolver(repo, {"src/target.ts"})
+    # In-repo path alias works
+    assert resolver.resolve("src/app.ts", "@safe/target") == "src/target.ts"
+    # Outside extends alias was blocked
+    assert resolver.resolve("src/app.ts", "@leaked/target") is None
+    # Outside/symlinked workspace packages were NOT registered
+    assert "@leaked/pkg" not in resolver.packages_by_name
+    assert "packages/escaped_dir" not in resolver.packages_by_dir
+    assert "packages/sym_pkg" not in resolver.packages_by_dir
+
+
+def test_workspace_resolver_allowed_config_files_and_no_disk_manifests(tmp_path: Path) -> None:
+    """Caller-vetted allowed_config_files and load_disk_manifests=False restrict disk reads strictly."""
+    repo = tmp_path / "repo"
+    (repo / "packages" / "allowed" / "src").mkdir(parents=True)
+    (repo / "packages" / "ignored" / "src").mkdir(parents=True)
+
+    (repo / "tsconfig.json").write_text(
+        json.dumps({"compilerOptions": {"paths": {"@root/*": ["packages/allowed/src/*"]}}}),
+        encoding="utf-8",
+    )
+    (repo / "packages" / "allowed" / "package.json").write_text(
+        json.dumps({"name": "@scope/allowed", "exports": {".": "./src/index.ts"}}),
+        encoding="utf-8",
+    )
+    (repo / "packages" / "ignored" / "package.json").write_text(
+        json.dumps({"name": "@scope/ignored", "exports": {".": "./src/index.ts"}}),
+        encoding="utf-8",
+    )
+    (repo / "packages" / "allowed" / "src" / "index.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    (repo / "packages" / "ignored" / "src" / "index.ts").write_text("export const b = 2;\n", encoding="utf-8")
+
+    all_files = {
+        "packages/allowed/src/index.ts",
+        "packages/ignored/src/index.ts",
+    }
+
+    # 1. With allowlist containing only packages/allowed/package.json (NOT ignored, NOT root tsconfig.json)
+    vetted = WorkspaceResolver(
+        repo,
+        all_files,
+        allowed_config_files={"packages/allowed/package.json"},
+    )
+    assert vetted.resolve("app.ts", "@scope/allowed") == "packages/allowed/src/index.ts"
+    assert vetted.resolve("app.ts", "@scope/ignored") is None
+    assert vetted.resolve("app.ts", "@root/index") is None
+    assert "@scope/ignored" not in vetted.packages_by_name
+
+    # 2. With load_disk_manifests=False: zero manifests read, relative resolution still works
+    no_disk = WorkspaceResolver(repo, all_files, load_disk_manifests=False)
+    assert no_disk.packages_by_name == {}
+    assert no_disk.tsconfigs_by_dir == {}
+    assert no_disk.resolve("packages/allowed/src/other.ts", "./index") == "packages/allowed/src/index.ts"
+    assert no_disk.resolve("app.ts", "@scope/allowed") is None

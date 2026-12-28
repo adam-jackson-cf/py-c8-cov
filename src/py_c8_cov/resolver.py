@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-import os
+import posixpath
 import re
 from collections import deque
 from collections.abc import Iterable
@@ -262,12 +263,14 @@ def _parse_imports_map(raw_imports: Any) -> dict[str, list[str]]:
 
 def _posix_join(base: str, rel: str) -> str:
     cleaned_rel = rel.replace("\\", "/")
-    if cleaned_rel.startswith("./"):
+    while cleaned_rel.startswith("./"):
         cleaned_rel = cleaned_rel[2:]
     combined = f"{base}/{cleaned_rel}" if base else cleaned_rel
-    norm = os.path.normpath(combined).replace("\\", "/")
+    norm = posixpath.normpath(combined)
     if norm == ".":
         return ""
+    if norm == ".." or norm.startswith("../"):
+        return norm
     return norm.lstrip("/")
 
 
@@ -355,6 +358,50 @@ def _normalize_allowed_config_files(
     return frozenset(normalized)
 
 
+_CONFIG_FILE_NAMES: tuple[str, ...] = (
+    "tsconfig.json",
+    "tsconfig.base.json",
+    "tsconfig.app.json",
+    "jsconfig.json",
+)
+
+
+def _resolve_config_candidate(candidate: Path, resolved_root: Path) -> Path | None:
+    """Resolve a tsconfig/jsconfig `extends` or `references` path strictly inside resolved_root."""
+    if _resolve_safe_in_repo(candidate, resolved_root, expect_file=True) is not None:
+        return candidate
+    if (
+        candidate.suffix.lower() != ".json"
+        and _resolve_safe_in_repo(
+            candidate.with_suffix(".json"), resolved_root, expect_file=True
+        )
+        is not None
+    ):
+        return candidate.with_suffix(".json")
+    if _resolve_safe_in_repo(candidate, resolved_root, expect_file=False) is not None:
+        for cfg_name in ("tsconfig.json", "jsconfig.json"):
+            nested = candidate / cfg_name
+            if _resolve_safe_in_repo(nested, resolved_root, expect_file=True) is not None:
+                return nested
+    return None
+
+
+def _merge_tsconfig_paths(
+    dest: dict[str, list[str]],
+    incoming: dict[str, list[str]],
+    *,
+    override: bool = True,
+) -> None:
+    for pattern, targets in incoming.items():
+        if override or pattern not in dest:
+            dest[pattern] = list(targets)
+        else:
+            existing = dest[pattern]
+            for t in targets:
+                if t not in existing:
+                    existing.append(t)
+
+
 def _load_tsconfig_recursive(
     cfg_path: Path,
     repo_root: Path,
@@ -363,7 +410,7 @@ def _load_tsconfig_recursive(
     allowed_rel_files: frozenset[str] | None = None,
     _depth: int = 0,
 ) -> tuple[str | None, dict[str, list[str]]]:
-    """Load baseUrl and paths from tsconfig.json following `extends` chains strictly inside repo_root."""
+    """Load baseUrl and paths from tsconfig/jsconfig following `extends` and `references` strictly inside repo_root."""
     if _depth > _MAX_TSCONFIG_EXTENDS_DEPTH:
         return (None, {})
     resolved_root = repo_root.resolve()
@@ -385,7 +432,7 @@ def _load_tsconfig_recursive(
     base_url: str | None = None
     paths: dict[str, list[str]] = {}
 
-    # Follow `extends` (string or list of strings in TS 5+), strictly contained within repo_root
+    # 1. Follow `extends` (string or list of strings in TS 5+), strictly contained within repo_root
     extends_val = data.get("extends")
     extends_list: list[str] = []
     if isinstance(extends_val, str):
@@ -395,26 +442,7 @@ def _load_tsconfig_recursive(
 
     for ext in extends_list:
         if ext.startswith("."):
-            candidate = resolved.parent / ext
-            parent_cfg: Path | None = None
-            if _resolve_safe_in_repo(candidate, resolved_root, expect_file=True) is not None:
-                parent_cfg = candidate
-            elif (
-                _resolve_safe_in_repo(
-                    candidate.with_suffix(".json"), resolved_root, expect_file=True
-                )
-                is not None
-            ):
-                parent_cfg = candidate.with_suffix(".json")
-            elif (
-                _resolve_safe_in_repo(candidate, resolved_root, expect_file=False) is not None
-                and _resolve_safe_in_repo(
-                    candidate / "tsconfig.json", resolved_root, expect_file=True
-                )
-                is not None
-            ):
-                parent_cfg = candidate / "tsconfig.json"
-
+            parent_cfg = _resolve_config_candidate(resolved.parent / ext, resolved_root)
             if parent_cfg is not None:
                 p_base, p_paths = _load_tsconfig_recursive(
                     parent_cfg,
@@ -425,8 +453,34 @@ def _load_tsconfig_recursive(
                 )
                 if p_base is not None:
                     base_url = p_base
-                paths.update(p_paths)
+                _merge_tsconfig_paths(paths, p_paths, override=True)
 
+    # 2. Follow solution-style `references` (e.g., {"files": [], "references": [{"path": "./tsconfig.app.json"}]})
+    refs_val = data.get("references")
+    if isinstance(refs_val, list):
+        for ref in refs_val:
+            if not isinstance(ref, dict):
+                continue
+            ref_raw = ref.get("path")
+            if not isinstance(ref_raw, str) or not ref_raw.strip():
+                continue
+            ref_str = ref_raw.strip()
+            if ref_str.startswith("/"):
+                continue
+            ref_cfg = _resolve_config_candidate(resolved.parent / ref_str, resolved_root)
+            if ref_cfg is not None:
+                r_base, r_paths = _load_tsconfig_recursive(
+                    ref_cfg,
+                    resolved_root,
+                    visited,
+                    allowed_rel_files=allowed_rel_files,
+                    _depth=_depth + 1,
+                )
+                if base_url is None and r_base is not None:
+                    base_url = r_base
+                _merge_tsconfig_paths(paths, r_paths, override=False)
+
+    # 3. Apply current config's own compilerOptions (overrides extends and references)
     compiler_opts = data.get("compilerOptions")
     if isinstance(compiler_opts, dict):
         try:
@@ -592,19 +646,25 @@ class WorkspaceResolver:
         for pkg_dir in sorted(pkg_dirs):
             self._register_package_dir(pkg_dir)
 
-        # Register root and package tsconfig.json files
+        # Register root and package tsconfig.json / jsconfig.json files
         for pkg_dir in sorted(pkg_dirs):
-            for cfg_name in ("tsconfig.json", "tsconfig.base.json", "tsconfig.app.json"):
+            rel_dir = ""
+            with contextlib.suppress(ValueError):
+                rel_dir = pkg_dir.relative_to(self.repo_root).as_posix()
+                if rel_dir == ".":
+                    rel_dir = ""
+            for cfg_name in _CONFIG_FILE_NAMES:
                 cfg_path = pkg_dir / cfg_name
                 if (
                     _resolve_safe_in_repo(cfg_path, self.repo_root, expect_file=True)
                     is not None
                 ):
                     self._register_tsconfig(pkg_dir, cfg_path)
-                    break
+                    if rel_dir in self.tsconfigs_by_dir:
+                        break
 
     def _index_from_allowlist(self, allowed: frozenset[str]) -> None:
-        """Index packages and tsconfigs exclusively from caller-vetted in-repo relative paths."""
+        """Index packages and tsconfig/jsconfig exclusively from caller-vetted in-repo relative paths."""
         pkg_dirs: set[Path] = set()
         tsconfig_candidates: dict[str, dict[str, Path]] = {}
 
@@ -615,7 +675,7 @@ class WorkspaceResolver:
             parent_dir = self.repo_root / parent_rel if parent_rel else self.repo_root
             if name == "package.json":
                 pkg_dirs.add(parent_dir)
-            elif name in ("tsconfig.json", "tsconfig.base.json", "tsconfig.app.json"):
+            elif name in _CONFIG_FILE_NAMES:
                 tsconfig_candidates.setdefault(parent_rel, {})[name] = self.repo_root / rel
 
         for pkg_dir in sorted(pkg_dirs):
@@ -623,10 +683,11 @@ class WorkspaceResolver:
 
         for parent_rel, by_name in sorted(tsconfig_candidates.items()):
             parent_dir = self.repo_root / parent_rel if parent_rel else self.repo_root
-            for cfg_name in ("tsconfig.json", "tsconfig.base.json", "tsconfig.app.json"):
+            for cfg_name in _CONFIG_FILE_NAMES:
                 if cfg_name in by_name:
                     self._register_tsconfig(parent_dir, by_name[cfg_name])
-                    break
+                    if parent_rel in self.tsconfigs_by_dir:
+                        break
 
     def _register_package_dir(self, pkg_dir: Path) -> None:
         safe_dir = _resolve_safe_in_repo(pkg_dir, self.repo_root, expect_file=False)
@@ -691,9 +752,17 @@ class WorkspaceResolver:
 
     def _probe_file(self, candidate: str) -> str | None:
         """Probe candidate path against all_files (exact, ext swap, ext append, directory index)."""
-        norm = candidate.replace("\\", "/").lstrip("./")
-        if norm.startswith(".."):
+        norm = candidate.replace("\\", "/")
+        if norm.startswith("/"):
             return None
+        while norm.startswith("./"):
+            norm = norm.removeprefix("./")
+        if norm:
+            norm = posixpath.normpath(norm)
+            if norm == ".":
+                norm = ""
+            elif norm == ".." or norm.startswith("../") or ".." in norm.split("/"):
+                return None
 
         # 1. Exact file match
         if norm in self.all_files:
@@ -1065,6 +1134,12 @@ def compute_static_reachability(
                 if nxt in prod_files:
                     record(nxt, "transitive", test_path)
                     queue_t.append((nxt, depth + 1))
+                    if nxt in file_reexports:
+                        for re_target in expand_barrel(nxt):
+                            if re_target not in visited_trans:
+                                visited_trans.add(re_target)
+                                record(re_target, "transitive", test_path)
+                                queue_t.append((re_target, depth + 1))
                 elif nxt in barrel_files or nxt in file_reexports:
                     for re_target in expand_barrel(nxt):
                         if re_target not in visited_trans:

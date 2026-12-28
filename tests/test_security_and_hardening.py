@@ -11,6 +11,7 @@ from py_c8_cov import (
     IstanbulFileData,
     SourceMapV3,
     WorkspaceResolver,
+    analyze_repository,
     discover_coverage_artifacts,
     normalize_coverage_path,
     parse_istanbul_json,
@@ -18,6 +19,7 @@ from py_c8_cov import (
     parse_lcov_text,
     parse_v8_coverage,
 )
+from py_c8_cov.resolver import compute_static_reachability
 from py_c8_cov.v8_engine import _source_from_cache_entry
 from py_c8_cov.v8_merge import (
     RangeTree,
@@ -760,3 +762,181 @@ def test_workspace_resolver_allowed_config_files_and_no_disk_manifests(tmp_path:
     assert no_disk.tsconfigs_by_dir == {}
     assert no_disk.resolve("packages/allowed/src/other.ts", "./index") == "packages/allowed/src/index.ts"
     assert no_disk.resolve("app.ts", "@scope/allowed") is None
+
+
+# --- v0.1.5 upstream parity gaps from enaible-analyzers ---
+
+
+def test_probe_file_rejects_escaping_relative_specifiers_property(tmp_path: Path) -> None:
+    """Invariant: ANY relative specifier climbing above project root must return None, never match a root file."""
+    all_files = {
+        "index.ts",
+        "foo.ts",
+        "outside/foo.ts",
+        "src/a.ts",
+        "src/nested/b.ts",
+    }
+    resolver = WorkspaceResolver(tmp_path, all_files, load_disk_manifests=False)
+
+    # Property check across importer depths 0..2: climbing (depth + 1) or more levels ALWAYS escapes
+    importers_by_depth = [
+        ("root.ts", 0),
+        ("src/a.ts", 1),
+        ("src/nested/b.ts", 2),
+    ]
+    for importer, depth in importers_by_depth:
+        for extra in (1, 2, 3):
+            climb = "../" * (depth + extra)
+            for tail in ("foo", "outside/foo", "index", ""):
+                spec = f"{climb}{tail}" if tail else climb.rstrip("/")
+                assert resolver.resolve(importer, spec) is None, (
+                    f"Escaping specifier {spec!r} from {importer!r} erroneously resolved!"
+                )
+
+    # Legitimate in-repo relative climbs still resolve properly
+    assert resolver.resolve("src/a.ts", "../foo") == "foo.ts"
+    assert resolver.resolve("src/a.ts", "..") == "index.ts"
+    assert resolver.resolve("src/nested/b.ts", "../../outside/foo") == "outside/foo.ts"
+    assert resolver.resolve("src/nested/b.ts", "./../../foo") == "foo.ts"
+    # Direct _probe_file calls with leading .. or / must always return None
+    assert resolver._probe_file("../outside/foo") is None
+    assert resolver._probe_file("../../../foo") is None
+    assert resolver._probe_file("/outside/foo") is None
+
+
+def test_jsconfig_and_solution_style_tsconfig_references(tmp_path: Path) -> None:
+    """Support jsconfig.json and solution-style tsconfig.json `references` in auto and allowlist modes."""
+    # 1. Pure JS repo with jsconfig.json (auto-discovery & allowlist)
+    js_repo = tmp_path / "js_repo"
+    (js_repo / "src" / "components").mkdir(parents=True)
+    (js_repo / "jsconfig.json").write_text(
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "baseUrl": "src",
+                    "paths": {"@ui/*": ["components/*"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (js_repo / "src" / "components" / "button.js").write_text("export const Button = () => null;\n", encoding="utf-8")
+    (js_repo / "src" / "utils.js").write_text("export const u = 1;\n", encoding="utf-8")
+    js_files = {"src/components/button.js", "src/utils.js"}
+
+    for allowed in (None, {"jsconfig.json"}):
+        res = WorkspaceResolver(js_repo, js_files, allowed_config_files=allowed)
+        assert res.resolve("src/app.js", "@ui/button") == "src/components/button.js"
+        assert res.resolve("src/app.js", "utils") == "src/utils.js"
+
+    # 2. Solution-style tsconfig.json (`files: []` + `references`), plus out-of-repo reference rejection
+    ts_repo = tmp_path / "ts_repo"
+    outside = tmp_path / "outside_ref"
+    (ts_repo / "src" / "app").mkdir(parents=True)
+    (ts_repo / "src" / "node").mkdir(parents=True)
+    outside.mkdir()
+
+    (outside / "tsconfig.leak.json").write_text(
+        json.dumps({"compilerOptions": {"paths": {"@leak/*": ["../ts_repo/src/app/*"]}}}),
+        encoding="utf-8",
+    )
+    (ts_repo / "tsconfig.json").write_text(
+        json.dumps(
+            {
+                "files": [],
+                "references": [
+                    {"path": "./tsconfig.app.json"},
+                    {"path": "./tsconfig.node.json"},
+                    {"path": "../outside_ref/tsconfig.leak.json"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ts_repo / "tsconfig.app.json").write_text(
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {"@app/*": ["src/app/*"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ts_repo / "tsconfig.node.json").write_text(
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    "paths": {"@node/*": ["src/node/*"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ts_repo / "src" / "app" / "main.ts").write_text("export const m = 1;\n", encoding="utf-8")
+    (ts_repo / "src" / "node" / "cli.ts").write_text("export const c = 2;\n", encoding="utf-8")
+    ts_files = {"src/app/main.ts", "src/node/cli.ts"}
+
+    # Auto-discovery mode
+    res_auto = WorkspaceResolver(ts_repo, ts_files)
+    assert res_auto.resolve("src/test.ts", "@app/main") == "src/app/main.ts"
+    assert res_auto.resolve("src/test.ts", "@node/cli") == "src/node/cli.ts"
+    assert res_auto.resolve("src/test.ts", "@leak/main") is None
+
+    # Allowlist mode: vetted references resolve; unvetted references are NOT read
+    res_allow = WorkspaceResolver(
+        ts_repo,
+        ts_files,
+        allowed_config_files={"tsconfig.json", "tsconfig.app.json"},
+    )
+    assert res_allow.resolve("src/test.ts", "@app/main") == "src/app/main.ts"
+    assert res_allow.resolve("src/test.ts", "@node/cli") is None
+    assert res_allow.resolve("src/test.ts", "@leak/main") is None
+
+
+def test_hybrid_prod_reexport_transitive_expansion(tmp_path: Path) -> None:
+    """Hybrid prod+reexport modules must expand re-exports on transitive hops as well as direct hops."""
+    # Direct graph test: test -> entry (prod) -> hybrid (prod + re-exports leaf) -> leaf (prod) -> deep_leaf (prod)
+    reach = compute_static_reachability(
+        prod_files={"src/entry.ts", "src/hybrid.ts", "src/leaf.ts", "src/deep_leaf.ts"},
+        barrel_files=set(),
+        test_files={"src/entry.test.ts"},
+        file_imports={
+            "src/entry.test.ts": ["src/entry.ts"],
+            "src/entry.ts": ["src/hybrid.ts"],
+            "src/leaf.ts": ["src/deep_leaf.ts"],
+        },
+        file_reexports={
+            "src/hybrid.ts": ["src/leaf.ts"],
+        },
+        max_transitive_depth=4,
+    )
+    assert reach["src/entry.ts"][0] == "direct"
+    assert reach["src/hybrid.ts"][0] == "transitive"
+    assert reach["src/leaf.ts"][0] == "transitive"
+    assert reach["src/deep_leaf.ts"][0] == "transitive"
+    assert reach["src/leaf.ts"][1] == ("src/entry.test.ts",)
+
+    # End-to-end analyze_repository check with real TS files on disk
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "leaf.ts").write_text("export function leaf() { return 42; }\n", encoding="utf-8")
+    (tmp_path / "src" / "hybrid.ts").write_text(
+        "export const version = '1.0';\nexport { leaf } from './leaf';\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "entry.ts").write_text(
+        "import { version, leaf } from './hybrid';\nexport const run = () => version + leaf();\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "entry.test.ts").write_text(
+        "import { run } from './entry';\nrun();\n",
+        encoding="utf-8",
+    )
+
+    rep = analyze_repository(tmp_path, discover_artifacts=False)
+    assert rep.files["src/entry.ts"].reachability == "direct"
+    assert rep.files["src/hybrid.ts"].reachability == "transitive"
+    assert rep.files["src/leaf.ts"].reachability == "transitive"
+    assert rep.files["src/leaf.ts"].linked_tests == ("src/entry.test.ts",)

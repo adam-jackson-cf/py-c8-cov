@@ -5,6 +5,13 @@ All notable changes to `py-c8-cov` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-28
+
+### Fixed
+- **Prevent relative path escape in `WorkspaceResolver._probe_file` (`resolver.py`):** Replaced `.lstrip("./")` with `removeprefix("./")` + `posixpath.normpath` containment so escaping relative imports (such as `../outside/foo` from root or `../../foo` from `src/a.ts`) are rejected instead of being stripped into root-relative lookups.
+- **Support `jsconfig.json` & solution-style `tsconfig.json` `references` (`resolver.py`):** Indexed `jsconfig.json` in both auto-discovery and `allowed_config_files` allowlist modes, and followed in-repo `"references": [{"path": ...}]` configs in `_load_tsconfig_recursive` to resolve `paths` and `baseUrl` aliases cleanly.
+- **Hybrid prod + re-export transitive expansion (`resolver.py`):** Expanded `export ... from` re-exports through hybrid modules (files containing both runtime exports and re-exports) on transitive hops in `compute_static_reachability`.
+
 ## [0.1.4] - 2026-12-28
 
 ### Added

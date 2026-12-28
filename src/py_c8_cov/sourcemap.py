@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import bisect
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -13,6 +14,14 @@ from typing import Any
 from urllib.parse import unquote
 
 from .paths import file_url_to_path
+
+
+def _strict_nonneg_int(val: Any, default: int = 0) -> int:
+    if type(val) is int:
+        return val if val >= 0 else default
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer() and val >= 0:
+        return int(val)
+    return default
 
 GREATEST_LOWER_BOUND = 1
 LEAST_UPPER_BOUND = -1
@@ -100,25 +109,32 @@ class SourceMapV3:
             self._load_standard(raw_map)
 
     def _load_standard(self, raw_map: dict[str, Any]) -> None:
-        raw_sources = raw_map.get("sources") or []
+        raw_sources = raw_map.get("sources")
+        if not isinstance(raw_sources, list):
+            raw_sources = []
         self.sources = [str(s) if s is not None else "" for s in raw_sources]
         raw_sc = raw_map.get("sourcesContent")
         if isinstance(raw_sc, list):
             self.sources_content = [
                 str(c) if isinstance(c, str) else None for c in raw_sc
             ]
-        raw_names = raw_map.get("names") or []
+        raw_names = raw_map.get("names")
+        if not isinstance(raw_names, list):
+            raw_names = []
         self.names = [str(nm) for nm in raw_names]
         mappings_str = str(raw_map.get("mappings") or "")
         self._lines = self._decode_mappings(mappings_str)
 
-    def _load_indexed(self, sections: list[dict[str, Any]]) -> None:
+    def _load_indexed(self, sections: list[Any]) -> None:
         has_any_content = False
         sc_accum: list[str | None] = []
         for section in sections:
-            offset = section.get("offset") or {}
-            line_off = int(offset.get("line", 0))
-            col_off = int(offset.get("column", 0))
+            if not isinstance(section, dict):
+                continue
+            raw_offset = section.get("offset")
+            offset = raw_offset if isinstance(raw_offset, dict) else {}
+            line_off = _strict_nonneg_int(offset.get("line"), 0)
+            col_off = _strict_nonneg_int(offset.get("column"), 0)
             sub = section.get("map")
             if not isinstance(sub, dict):
                 continue
@@ -321,6 +337,8 @@ def parse_data_url_sourcemap(url: str) -> dict[str, Any] | None:
 def extract_sourcemap_from_source(
     source_text: str,
     script_path: Path,
+    *,
+    source_root: Path | None = None,
 ) -> dict[str, Any] | None:
     """Find and load inline or external Source Map v3 referenced by source_text."""
     matches = list(_SOURCE_MAP_COMMENT_RE.finditer(source_text))
@@ -330,11 +348,15 @@ def extract_sourcemap_from_source(
     if url.startswith("data:"):
         return parse_data_url_sourcemap(url)
     if url.startswith("file://"):
-        map_path = Path(file_url_to_path(url))
+        map_path = Path(file_url_to_path(url)).resolve()
     else:
         map_path = (script_path.parent / unquote(url)).resolve()
+    if source_root is not None:
+        root_resolved = source_root.resolve()
+        if not map_path.is_relative_to(root_resolved):
+            return None
     try:
-        raw = json.loads(map_path.read_text(encoding="utf-8"))
+        raw = json.loads(map_path.read_text(encoding="utf-8-sig"))
         return raw if isinstance(raw, dict) else None
     except (OSError, ValueError):
         return None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlparse
@@ -182,6 +183,25 @@ def file_url_to_path(url_or_path: str) -> str:
     return raw_path
 
 
+def _safe_contained_candidate(
+    raw_candidate: str,
+    root_resolved: Path,
+) -> tuple[str, Path] | None:
+    """Collapse `..`/`.` segments and verify the candidate stays strictly inside root_resolved."""
+    if not raw_candidate:
+        return None
+    norm = posixpath.normpath(raw_candidate.lstrip("/"))
+    if norm in ("", ".", "..") or norm.startswith("../") or ".." in norm.split("/"):
+        return None
+    try:
+        probe = (root_resolved / norm).resolve()
+    except OSError:
+        return None
+    if not probe.is_relative_to(root_resolved):
+        return None
+    return (norm, probe)
+
+
 def normalize_coverage_path(
     raw_path: str,
     *,
@@ -201,48 +221,63 @@ def normalize_coverage_path(
     if source_root is not None:
         root_resolved = source_root.resolve()
         root_posix = root_resolved.as_posix().rstrip("/")
+        # Collapse `..` in absolute POSIX paths before prefix matching
+        norm_cleaned = posixpath.normpath(cleaned) if cleaned.startswith("/") else cleaned
         # Direct absolute match against source_root (or unresolved source_root)
         raw_root_posix = source_root.as_posix().rstrip("/")
         for prefix in (root_posix, raw_root_posix):
-            if cleaned == prefix:
+            if norm_cleaned == prefix:
                 return "."
-            if cleaned.startswith(prefix + "/"):
-                return cleaned[len(prefix) + 1 :]
+            if norm_cleaned.startswith(prefix + "/"):
+                rel_tail = norm_cleaned[len(prefix) + 1 :]
+                if ".." not in rel_tail.split("/"):
+                    return rel_tail
 
         # Try resolving symlinked local paths
-        if cleaned.startswith("/") and os.path.exists(cleaned):
+        if norm_cleaned.startswith("/") and os.path.exists(norm_cleaned):
             try:
-                resolved_file = Path(cleaned).resolve()
+                resolved_file = Path(norm_cleaned).resolve()
                 rel = resolved_file.relative_to(root_resolved)
                 return rel.as_posix()
             except ValueError:
                 pass
 
-        # Strip well-known CI / Docker prefixes and verify against source_root
+        # Strip well-known CI / Docker prefixes and verify strictly inside source_root
         for pattern in _CI_PREFIX_PATTERNS:
-            m = pattern.match(cleaned)
+            m = pattern.match(norm_cleaned)
             if m:
-                candidate = cleaned[m.end() :]
+                raw_cand = norm_cleaned[m.end() :]
+                # Reject explicit traversal segments inside raw CI candidate
+                if ".." in raw_cand.split("/"):
+                    continue
+                safe = _safe_contained_candidate(raw_cand, root_resolved)
+                if safe is None:
+                    continue
+                cand_norm, probe = safe
                 if (
-                    (known_rel_paths is not None and candidate in known_rel_paths)
-                    or (root_resolved / candidate).exists()
+                    (known_rel_paths is not None and cand_norm in known_rel_paths)
+                    or probe.exists()
                 ):
-                    return candidate
+                    return cand_norm
 
         # Tail-matching fallback for arbitrary Docker/CI absolute paths
-        if cleaned.startswith("/") or (len(cleaned) >= 3 and cleaned[1:3] == ":/"):
-            parts = [p for p in cleaned.split("/") if p and p != "."]
-            # Strip Windows drive letter if present
-            if parts and parts[0].endswith(":"):
-                parts = parts[1:]
-            # Try suffixes from longest to shortest (skipping bare filename unless unique)
+        if norm_cleaned.startswith("/") or (len(norm_cleaned) >= 3 and norm_cleaned[1:3] == ":/"):
+            # Strip Windows drive letter if present before normalizing
+            drive_stripped = norm_cleaned
+            if len(drive_stripped) >= 3 and drive_stripped[1:3] == ":/":
+                drive_stripped = "/" + drive_stripped[3:]
+            collapsed = posixpath.normpath(drive_stripped)
+            parts = [p for p in collapsed.split("/") if p and p not in (".", "..")]
+            # Try suffixes from longest to shortest
             for idx in range(len(parts)):
                 candidate = "/".join(parts[idx:])
                 if known_rel_paths is not None:
                     if candidate in known_rel_paths:
                         return candidate
-                elif (root_resolved / candidate).is_file():
-                    return candidate
+                else:
+                    safe = _safe_contained_candidate(candidate, root_resolved)
+                    if safe is not None and safe[1].is_file():
+                        return safe[0]
 
     # Relative path cleanup
     if cleaned.startswith("./"):

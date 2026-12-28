@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,11 +17,29 @@ from .models import (
 from .paths import normalize_coverage_path
 
 
+def _strict_nonneg_int(val: Any) -> int | None:
+    """Parse a non-negative integer, rejecting bool, None, Infinity, NaN, and non-numeric types."""
+    if type(val) is int:
+        return val if val >= 0 else None
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer() and val >= 0:
+            return int(val)
+        return None
+    return None
+
+
+def _strict_pos_int(val: Any) -> int | None:
+    parsed = _strict_nonneg_int(val)
+    if parsed is None or parsed <= 0:
+        return None
+    return parsed
+
+
 def _is_line_col(obj: Any) -> bool:
     return (
         isinstance(obj, dict)
-        and isinstance(obj.get("line"), int)
-        and isinstance(obj.get("column"), int)
+        and _strict_pos_int(obj.get("line")) is not None
+        and _strict_nonneg_int(obj.get("column")) is not None
     )
 
 
@@ -237,14 +256,31 @@ def merge_istanbul_file_data(
     )
 
 
+def _extract_meta_line(meta: Any) -> int:
+    if not isinstance(meta, dict):
+        return 0
+    direct = _strict_pos_int(meta.get("line"))
+    if direct is not None:
+        return direct
+    loc = meta.get("loc")
+    if isinstance(loc, dict):
+        start = loc.get("start")
+        if isinstance(start, dict):
+            from_loc = _strict_pos_int(start.get("line"))
+            if from_loc is not None:
+                return from_loc
+    return 0
+
+
 def file_coverage_from_istanbul_data(data: IstanbulFileData) -> FileCoverage:
     """Build a normalized FileCoverage from IstanbulFileData."""
     line_hits = data.get_line_coverage()
     fn_hits: dict[str, tuple[int, int]] = {}
     for fn_id, count in data.f.items():
-        meta = data.fn_map.get(fn_id) or {}
+        raw_meta = data.fn_map.get(fn_id)
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
         name = str(meta.get("name") or f"(anonymous_{fn_id})")
-        line_no = int(meta.get("line") or (meta.get("loc", {}).get("start", {}).get("line", 0)))
+        line_no = _extract_meta_line(meta)
         key = f"{line_no}:{name}"
         prev = fn_hits.get(key)
         if prev is None:
@@ -254,8 +290,9 @@ def file_coverage_from_istanbul_data(data: IstanbulFileData) -> FileCoverage:
 
     branch_hits: dict[tuple[int, int, int], int] = {}
     for br_id, counts in data.b.items():
-        meta = data.branch_map.get(br_id) or {}
-        line_no = int(meta.get("line") or (meta.get("loc", {}).get("start", {}).get("line", 0)))
+        raw_meta = data.branch_map.get(br_id)
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        line_no = _extract_meta_line(meta)
         block_num = int(br_id) if br_id.isdigit() else 0
         for branch_idx, cnt in enumerate(counts):
             branch_hits[(line_no, block_num, branch_idx)] = cnt
@@ -287,6 +324,51 @@ def _is_final_entry(entry: Any) -> bool:
     )
 
 
+def _clean_dict_map(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def _clean_int_counts(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in raw.items():
+        parsed = _strict_nonneg_int(v)
+        if parsed is not None:
+            out[str(k)] = parsed
+    return out
+
+
+def _clean_branch_counts(raw: Any) -> dict[str, list[int]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[int]] = {}
+    for k, v in raw.items():
+        if not isinstance(v, list):
+            continue
+        cleaned_list: list[int] = []
+        for c in v:
+            parsed = _strict_nonneg_int(c)
+            if parsed is not None:
+                cleaned_list.append(parsed)
+        if cleaned_list:
+            out[str(k)] = cleaned_list
+    return out
+
+
+def _extract_summary_pair(section: Any, default_total: int = 0, default_covered: int = 0) -> tuple[int, int]:
+    if not isinstance(section, dict):
+        return (default_total, default_covered)
+    tot = _strict_nonneg_int(section.get("total"))
+    cov = _strict_nonneg_int(section.get("covered"))
+    return (
+        tot if tot is not None else default_total,
+        cov if cov is not None else default_covered,
+    )
+
+
 def parse_istanbul_json(
     path: Path | str,
     *,
@@ -294,7 +376,7 @@ def parse_istanbul_json(
 ) -> CoverageReport:
     """Parse an Istanbul coverage-final.json or coverage-summary.json file."""
     file_path = Path(path)
-    raw = json.loads(file_path.read_text(encoding="utf-8"))
+    raw = json.loads(file_path.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise ValueError(f"Expected JSON object in Istanbul report: {file_path}")
 
@@ -307,16 +389,12 @@ def parse_istanbul_json(
             norm_path = normalize_coverage_path(raw_file_path, source_root=source_root)
             ist_data = IstanbulFileData(
                 path=norm_path,
-                statement_map=dict(entry.get("statementMap") or {}),
-                s={str(k): int(v) for k, v in (entry.get("s") or {}).items()},
-                fn_map=dict(entry.get("fnMap") or {}),
-                f={str(k): int(v) for k, v in (entry.get("f") or {}).items()},
-                branch_map=dict(entry.get("branchMap") or {}),
-                b={
-                    str(k): [int(c) for c in v]
-                    for k, v in (entry.get("b") or {}).items()
-                    if isinstance(v, list)
-                },
+                statement_map=_clean_dict_map(entry.get("statementMap")),
+                s=_clean_int_counts(entry.get("s")),
+                fn_map=_clean_dict_map(entry.get("fnMap")),
+                f=_clean_int_counts(entry.get("f")),
+                branch_map=_clean_dict_map(entry.get("branchMap")),
+                b=_clean_branch_counts(entry.get("b")),
                 all=bool(entry.get("all", False)),
             )
             existing = files.get(norm_path)
@@ -326,24 +404,28 @@ def parse_istanbul_json(
             else:
                 files[norm_path] = file_coverage_from_istanbul_data(ist_data)
         elif _is_summary_entry(entry):
+            lines = entry.get("lines")
+            if not isinstance(lines, dict):
+                continue
+            l_tot = _strict_nonneg_int(lines.get("total"))
+            l_cov = _strict_nonneg_int(lines.get("covered"))
+            if l_tot is None or l_cov is None:
+                continue
             norm_path = normalize_coverage_path(str(key), source_root=source_root)
-            lines = entry.get("lines") or {}
-            stmts = entry.get("statements") or {}
-            funcs = entry.get("functions") or {}
-            branches = entry.get("branches") or {}
-            l_tot = int(lines.get("total", 0))
-            l_cov = int(lines.get("covered", 0))
+            s_tot, s_cov = _extract_summary_pair(entry.get("statements"), l_tot, l_cov)
+            f_tot, f_cov = _extract_summary_pair(entry.get("functions"), 0, 0)
+            b_tot, b_cov = _extract_summary_pair(entry.get("branches"), 0, 0)
             fc = FileCoverage(
                 path=norm_path,
                 status="measured",
                 lines_total=l_tot,
                 lines_covered=l_cov,
-                statements_total=int(stmts.get("total", l_tot)),
-                statements_covered=int(stmts.get("covered", l_cov)),
-                functions_total=int(funcs.get("total", 0)),
-                functions_covered=int(funcs.get("covered", 0)),
-                branches_total=int(branches.get("total", 0)),
-                branches_covered=int(branches.get("covered", 0)),
+                statements_total=s_tot,
+                statements_covered=s_cov,
+                functions_total=f_tot,
+                functions_covered=f_cov,
+                branches_total=b_tot,
+                branches_covered=b_cov,
                 coverage_pct=nullable_percent(l_cov, l_tot),
             )
             files[norm_path] = fc

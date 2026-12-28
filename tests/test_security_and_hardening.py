@@ -1,0 +1,397 @@
+"""Security, containment, and malformed-input regression tests (v0.1.1 audit items 1-4)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from py_c8_cov import (
+    IstanbulFileData,
+    SourceMapV3,
+    discover_coverage_artifacts,
+    normalize_coverage_path,
+    parse_istanbul_json,
+    parse_lcov,
+    parse_lcov_text,
+    parse_v8_coverage,
+)
+from py_c8_cov.v8_engine import _source_from_cache_entry
+from py_c8_cov.v8_merge import parse_raw_v8_process_cov
+
+# --- Item 1: Istanbul JSON hardening ---
+
+
+def test_istanbul_malformed_types_booleans_null_infinity_and_bom(tmp_path: Path) -> None:
+    """Reject non-dict maps/locs, booleans, null, Infinity, <=0 lines, and handle UTF-8 BOM."""
+    # Raw JSON text including Infinity (valid in Python's json.loads) and UTF-8 BOM
+    raw_json = """\ufeff{
+      "src/good.ts": {
+        "path": "src/good.ts",
+        "statementMap": {
+          "0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 10}},
+          "1": {"start": {"line": true, "column": 0}, "end": {"line": 1, "column": 5}},
+          "2": {"start": {"line": 0, "column": 0}, "end": {"line": 0, "column": 5}},
+          "3": {"start": {"line": -4, "column": 0}, "end": {"line": -4, "column": 5}},
+          "4": "not-a-dict",
+          "5": {"start": {"line": 2, "column": 0}, "end": {"line": 2, "column": 10}},
+          "6": {"start": {"line": 3, "column": 0}, "end": {"line": 3, "column": 10}},
+          "7": {"start": {"line": 4, "column": 0}, "end": {"line": 4, "column": 10}}
+        },
+        "s": {
+          "0": 3,
+          "1": 1,
+          "2": 1,
+          "3": 1,
+          "4": 1,
+          "5": null,
+          "6": true,
+          "7": Infinity
+        },
+        "fnMap": {
+          "0": {"name": "okFn", "line": 1, "loc": "not-a-dict"},
+          "1": "malformed-fn-meta"
+        },
+        "f": {
+          "0": 2,
+          "1": null,
+          "2": true,
+          "3": Infinity
+        },
+        "branchMap": {
+          "0": {"line": 1, "loc": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}}},
+          "1": "malformed-branch-meta"
+        },
+        "b": {
+          "0": [1, null, true, Infinity, 0],
+          "1": "not-a-list"
+        }
+      },
+      "src/bad_maps.ts": {
+        "path": "src/bad_maps.ts",
+        "statementMap": {
+          "0": {"start": {"line": 5, "column": 0}, "end": {"line": 5, "column": 5}}
+        },
+        "s": {"0": 1},
+        "fnMap": "not-a-dict",
+        "f": ["not-a-dict"],
+        "branchMap": 123,
+        "b": "not-a-dict"
+      }
+    }"""
+    p = tmp_path / "coverage-final.json"
+    p.write_text(raw_json, encoding="utf-8")
+
+    rep = parse_istanbul_json(p)
+    assert "src/good.ts" in rep.files
+    fc = rep.files["src/good.ts"]
+    # Only statement "0" (line 1, hits 3) is valid; bool/null/Infinity/line<=0/non-dict skipped
+    assert fc.line_hits == {1: 3}
+    assert fc.lines_total == 1
+    assert fc.lines_covered == 1
+    assert fc.functions_total == 1
+    assert fc.functions_covered == 1
+    # Branch "0" retains only valid int counts [1, 0]
+    assert fc.branches_total == 2
+    assert fc.branches_covered == 1
+
+    # Non-dict fnMap/f/branchMap/b do not crash with AttributeError
+    assert "src/bad_maps.ts" in rep.files
+    assert rep.files["src/bad_maps.ts"].line_hits == {5: 1}
+
+
+def test_istanbul_summary_rejects_booleans_and_infinity(tmp_path: Path) -> None:
+    raw_summary = """\ufeff{
+      "total": {"lines": {"total": 10, "covered": 5, "skipped": 0, "pct": 50}},
+      "src/valid.ts": {
+        "lines": {"total": 4, "covered": 2, "skipped": 0, "pct": 50},
+        "statements": {"total": 4, "covered": 2, "skipped": 0, "pct": 50},
+        "functions": {"total": true, "covered": false},
+        "branches": "not-a-dict"
+      },
+      "src/bool_lines.ts": {
+        "lines": {"total": true, "covered": true}
+      },
+      "src/inf_lines.ts": {
+        "lines": {"total": Infinity, "covered": 1}
+      }
+    }"""
+    p = tmp_path / "coverage-summary.json"
+    p.write_text(raw_summary, encoding="utf-8")
+
+    rep = parse_istanbul_json(p)
+    assert list(rep.files.keys()) == ["src/valid.ts"]
+    fc = rep.files["src/valid.ts"]
+    assert (fc.lines_covered, fc.lines_total) == (2, 4)
+    assert (fc.functions_covered, fc.functions_total) == (0, 0)
+    assert (fc.branches_covered, fc.branches_total) == (0, 0)
+
+
+def test_istanbul_file_data_get_line_coverage_rejects_bool_and_non_pos() -> None:
+    data = IstanbulFileData(
+        path="src/x.ts",
+        statement_map={
+            "0": {"start": {"line": True, "column": 0}},
+            "1": {"start": {"line": 0, "column": 0}},
+            "2": {"start": {"line": -1, "column": 0}},
+            "3": {"start": {"line": 10, "column": 0}},
+            "4": {"start": {"line": 11, "column": 0}},
+        },
+        s={"0": 1, "1": 1, "2": 1, "3": True, "4": 2},
+    )
+    assert data.get_line_coverage() == {11: 2}
+
+
+# --- Item 2: Strict source_root containment & V8 DoS/malformed-input hardening ---
+
+
+def test_v8_strict_source_root_containment_blocks_outside_and_symlinks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    repo.mkdir()
+    outside.mkdir()
+
+    secret_js = outside / "secret.js"
+    secret_js.write_text("export const secret = 'TOP_SECRET';\n", encoding="utf-8")
+
+    secret_map = outside / "secret.js.map"
+    secret_map.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "sources": ["secret_orig.ts"],
+                "mappings": "AAAA",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (outside / "secret_orig.ts").write_text("export const orig = 'SECRET_ORIG';\n", encoding="utf-8")
+
+    # 1. Symlink inside repo pointing to outside secret.js
+    symlink_js = repo / "escaped.js"
+    symlink_js.symlink_to(secret_js)
+
+    # 2. Legit JS inside repo whose sourceMappingURL points outside repo via ..
+    tricky_map_js = repo / "tricky_map.js"
+    tricky_map_js.write_text(
+        "export const x = 1;\n//# sourceMappingURL=../outside/secret.js.map\n",
+        encoding="utf-8",
+    )
+
+    # 3. Legit JS inside repo with an in-repo .map whose sources[0] traverses outside repo
+    (repo / "tricky_src.js.map").write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "sources": ["../outside/secret_orig.ts"],
+                "mappings": "AAAA",
+            }
+        ),
+        encoding="utf-8",
+    )
+    tricky_src_js = repo / "tricky_src.js"
+    tricky_src_js.write_text(
+        "export const y = 2;\n//# sourceMappingURL=tricky_src.js.map\n",
+        encoding="utf-8",
+    )
+
+    v8_json = repo / "coverage.json"
+    v8_json.write_text(
+        json.dumps(
+            {
+                "result": [
+                    {
+                        "scriptId": "1",
+                        "url": secret_js.as_uri(),
+                        "functions": [
+                            {"functionName": "", "isBlockCoverage": True, "ranges": [{"startOffset": 0, "endOffset": 30, "count": 1}]}
+                        ],
+                    },
+                    {
+                        "scriptId": "2",
+                        "url": symlink_js.as_uri(),
+                        "functions": [
+                            {"functionName": "", "isBlockCoverage": True, "ranges": [{"startOffset": 0, "endOffset": 30, "count": 1}]}
+                        ],
+                    },
+                    {
+                        "scriptId": "3",
+                        "url": tricky_map_js.as_uri(),
+                        "functions": [
+                            {"functionName": "", "isBlockCoverage": True, "ranges": [{"startOffset": 0, "endOffset": 19, "count": 1}]}
+                        ],
+                    },
+                    {
+                        "scriptId": "4",
+                        "url": tricky_src_js.as_uri(),
+                        "functions": [
+                            {"functionName": "", "isBlockCoverage": True, "ranges": [{"startOffset": 0, "endOffset": 19, "count": 1}]}
+                        ],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rep = parse_v8_coverage(v8_json, source_root=repo)
+    # Direct outside path and symlink escape must NOT be read or reported
+    assert not any("secret" in p for p in rep.files)
+    assert "escaped.js" not in rep.files
+    # tricky_map.js had its external ../outside/secret.js.map blocked, so it stays as tricky_map.js (not remapped to outside)
+    assert "tricky_map.js" in rep.files
+    # tricky_src.js had its ../outside/secret_orig.ts read blocked (PermissionError caught), so outside file is never read
+    assert "tricky_src.js" not in rep.files
+
+
+def test_v8_cache_entry_caps_huge_line_lengths() -> None:
+    data, fake = _source_from_cache_entry(
+        {"data": {"version": 3, "sources": ["a.ts"], "mappings": "AAAA"}, "lineLengths": [10_000_000_000]}
+    )
+    assert data is not None
+    assert fake is None
+
+    # Boolean / negative / Infinity lengths also rejected safely
+    _, fake_bool = _source_from_cache_entry({"data": {}, "lineLengths": [True]})
+    assert fake_bool is None
+    _, fake_inf = _source_from_cache_entry({"data": {}, "lineLengths": [float("inf")]})
+    assert fake_inf is None
+
+    # Normal small lineLengths still works
+    _, fake_ok = _source_from_cache_entry({"data": {}, "lineLengths": [3, 2]})
+    assert fake_ok == "...\n..\n"
+
+
+def test_sourcemap_indexed_non_dict_sections_and_v8_infinity() -> None:
+    sm = SourceMapV3(
+        {
+            "version": 3,
+            "sections": [
+                "not-a-dict",
+                None,
+                {"offset": "bad", "map": {"version": 3, "sources": ["a.ts"], "mappings": "AAAA"}},
+                {"offset": {"line": float("inf"), "column": True}, "map": {"version": 3, "sources": ["b.ts"], "mappings": "AAAA"}},
+            ],
+        }
+    )
+    pos = sm.original_position_for(1, 0)
+    assert pos.source in ("a.ts", "b.ts")
+
+    # Infinity / bool in V8 ranges must not raise OverflowError
+    pcov = parse_raw_v8_process_cov(
+        {
+            "result": [
+                {
+                    "scriptId": "1",
+                    "url": "file:///app/x.js",
+                    "functions": [
+                        {
+                            "functionName": "f",
+                            "isBlockCoverage": True,
+                            "ranges": [
+                                {"startOffset": 0, "endOffset": float("inf"), "count": 1},
+                                {"startOffset": 0, "endOffset": 10, "count": True},
+                                {"startOffset": 0, "endOffset": 10, "count": 2},
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    assert len(pcov.result) == 1
+    assert len(pcov.result[0].functions[0].ranges) == 1
+    assert pcov.result[0].functions[0].ranges[0].count == 2
+
+
+def test_parse_v8_single_corrupt_or_non_v8_file_raises_value_error(tmp_path: Path) -> None:
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupt V8 coverage JSON"):
+        parse_v8_coverage(corrupt)
+
+    non_v8 = tmp_path / "not_v8.json"
+    non_v8.write_text('{"foo": "bar"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="Not a V8 coverage JSON"):
+        parse_v8_coverage(non_v8)
+
+
+# --- Item 3: LCOV UTF-8 BOM & negative hit safety ---
+
+
+def test_lcov_utf8_bom_and_negative_hit_clamping(tmp_path: Path) -> None:
+    lcov_path = tmp_path / "lcov.info"
+    lcov_path.write_bytes(
+        b"\xef\xbb\xbfSF:src/app.ts\n"
+        b"FN:1,run\n"
+        b"FNDA:2,run\n"
+        b"FNDA:-5,run\n"
+        b"DA:1,1\n"
+        b"DA:1,-1\n"
+        b"DA:2,-3\n"
+        b"BRDA:1,0,0,2\n"
+        b"BRDA:1,0,0,-2\n"
+        b"end_of_record\n"
+    )
+
+    rep = parse_lcov(lcov_path)
+    assert "src/app.ts" in rep.files
+    fc = rep.files["src/app.ts"]
+    # Negative DA:1,-1 MUST NOT cancel DA:1,1 back to 0!
+    assert fc.line_hits[1] == 1
+    assert fc.line_hits[2] == 0
+    assert (fc.lines_covered, fc.lines_total) == (1, 2)
+    assert fc.function_hits["run"] == (1, 2)
+    assert fc.branch_hits[(1, 0, 0)] == 2
+
+    # Also check direct parse_lcov_text with leading BOM
+    rep_txt = parse_lcov_text("\ufeffSF:src/bom.ts\nDA:1,1\nend_of_record\n")
+    assert "src/bom.ts" in rep_txt.files
+
+
+# --- Item 4: Path traversal containment & symlink skipping ---
+
+
+def test_normalize_coverage_path_blocks_traversal_and_symlink_escape(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside.js"
+    outside.write_text("export const x = 1;\n", encoding="utf-8")
+
+    # Symlink inside repo escaping to outside.js
+    (repo / "escaped.js").symlink_to(outside)
+
+    # /app/../../outside.js must NOT resolve to outside.js or probe outside repo
+    res = normalize_coverage_path("/app/../../outside.js", source_root=repo)
+    assert res == "/app/../../outside.js"
+
+    res2 = normalize_coverage_path("/github/workspace/../../outside.js", source_root=repo)
+    assert res2 == "/github/workspace/../../outside.js"
+
+    # Symlink pointing outside repo must not match as a repo-relative file
+    res3 = normalize_coverage_path("/app/escaped.js", source_root=repo)
+    assert res3 != "escaped.js"
+
+
+def test_discover_coverage_artifacts_skips_symlinks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    (repo / "coverage").mkdir(parents=True)
+    (outside / "cov_dir").mkdir(parents=True)
+
+    # Real in-repo artifact
+    real_lcov = repo / "coverage" / "lcov.info"
+    real_lcov.write_text("SF:src/a.ts\nDA:1,1\nend_of_record\n", encoding="utf-8")
+
+    # Symlinked artifact file pointing outside
+    out_lcov = outside / "secret.lcov"
+    out_lcov.write_text("SF:secret.ts\nDA:1,1\nend_of_record\n", encoding="utf-8")
+    (repo / "coverage" / "linked.lcov").symlink_to(out_lcov)
+
+    # Symlinked directory pointing outside
+    (outside / "cov_dir" / "lcov.info").write_text("SF:x.ts\nDA:1,1\nend_of_record\n", encoding="utf-8")
+    (repo / "linked_cov").symlink_to(outside / "cov_dir", target_is_directory=True)
+
+    discovered = discover_coverage_artifacts(repo)
+    assert discovered == [real_lcov.resolve()]

@@ -47,10 +47,10 @@ _ARTIFACT_SKIP_DIRS: frozenset[str] = frozenset(
 def _is_v8_coverage_json(path: Path) -> bool:
     try:
         with path.open("rb") as fh:
-            head = fh.read(512).decode("utf-8", errors="ignore")
+            head = fh.read(512).decode("utf-8-sig", errors="ignore")
         if '"result"' not in head:
             return False
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
         return isinstance(data, dict) and isinstance(data.get("result"), list)
     except (OSError, ValueError):
         return False
@@ -58,13 +58,13 @@ def _is_v8_coverage_json(path: Path) -> bool:
 
 def _is_istanbul_json(path: Path) -> bool:
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
         if not isinstance(data, dict) or not data:
             return False
         for key, val in data.items():
             if not isinstance(val, dict):
                 continue
-            if "statementMap" in val and "s" in val:
+            if isinstance(val.get("statementMap"), dict) and isinstance(val.get("s"), dict):
                 return True
             if key == "total" and isinstance(val.get("lines"), dict):
                 return True
@@ -100,7 +100,7 @@ def load_coverage_artifact(
         raise ValueError(f"Unrecognized JSON coverage format: {target}")
 
     # Sniff LCOV text fallback
-    head = target.read_text(encoding="utf-8", errors="replace")[:512]
+    head = target.read_text(encoding="utf-8-sig", errors="replace")[:512]
     if "SF:" in head or "TN:" in head:
         return parse_lcov(target, source_root=source_root)
 
@@ -115,15 +115,27 @@ def discover_coverage_artifacts(repo_root: Path) -> list[Path]:
     istanbul_summary: list[Path] = []
     v8_dirs: list[Path] = []
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _ARTIFACT_SKIP_DIRS)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _ARTIFACT_SKIP_DIRS
+            and not os.path.islink(os.path.join(dirpath, d))
+        )
         cur = Path(dirpath)
         cur_name_lower = cur.name.lower()
 
         v8_candidates: list[Path] = []
         for fname in sorted(filenames):
-            low = fname.lower()
             full = cur / fname
+            if full.is_symlink():
+                continue
+            try:
+                if not full.resolve().is_relative_to(root):
+                    continue
+            except OSError:
+                continue
+            low = fname.lower()
             if low == "lcov.info" or low.endswith(".lcov") or low.endswith(".lcov.info"):
                 lcov_files.append(full)
             elif low == "coverage-final.json":

@@ -5,6 +5,14 @@ All notable changes to `py-c8-cov` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-28
+
+### Fixed
+- **Istanbul JSON hardening (`istanbul.py`, `models.py`):** Decode with `utf-8-sig`, reject non-dict `f`/`b`/`statementMap`/`fnMap`/`branchMap`/`loc` values without raising `AttributeError`, reject `bool` for line numbers and hit counts (`type(x) is int`), require `line_no > 0`, handle `Infinity`/`NaN` safely without `OverflowError`, and skip `null` entries in `s`/`f`/`b`.
+- **V8 coverage & Source Map v3 containment and DoS hardening (`v8_engine.py`, `sourcemap.py`, `v8_merge.py`):** Enforce strict `source_root` containment (`resolved.is_relative_to(root_resolved)`) before reading `sc.url`, external `sourceMappingURL` `.map` files, or sourcemap `sources[]` from disk (blocking path traversal and symlink escapes); cap synthetic `lineLengths` allocations in `source-map-cache` to prevent OOM DoS; guard non-dict `"sections"` entries and non-finite `Infinity` offsets/counts; raise `ValueError` on single corrupt or non-V8 JSON files instead of returning an empty report.
+- **LCOV BOM & negative hit safety (`lcov.py`):** Decode LCOV files with `utf-8-sig` (and strip leading BOM in `parse_lcov_text`), and clamp negative hit counts (`DA:`, `FNDA:`, `BRDA:`, summary counters) to `>= 0` so negative values cannot cancel covered hits.
+- **Path normalization & discovery containment (`paths.py`, `analyzer.py`):** Collapse and reject `..` traversal and symlink escapes before probing against `source_root` in `normalize_coverage_path`, and skip symlinked files and directories in `discover_coverage_artifacts`.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

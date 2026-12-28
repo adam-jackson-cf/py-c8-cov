@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -369,6 +370,26 @@ class CovSource:
         return min(cov_line.start_col + rel_col, cov_line.end_col)
 
 
+_MAX_SYNTHETIC_LINE_LEN = 1_000_000
+_MAX_SYNTHETIC_LINES = 500_000
+_MAX_SYNTHETIC_SOURCE_CHARS = 10_000_000
+
+
+def _is_within_root(target: Path, root_resolved: Path) -> bool:
+    try:
+        return target.resolve().is_relative_to(root_resolved)
+    except OSError:
+        return False
+
+
+def _strict_nonneg_int(val: Any) -> int | None:
+    if type(val) is int:
+        return val if val >= 0 else None
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer() and val >= 0:
+        return int(val)
+    return None
+
+
 class V8ToIstanbul:
     """Convert raw V8 function coverage blocks for one script into Istanbul file data."""
 
@@ -382,6 +403,7 @@ class V8ToIstanbul:
         raw_source_map: dict[str, Any] | None = None,
         exclude_path: Callable[[str], bool] | None = None,
         honor_istanbul_ignore: bool = True,
+        source_root: Path | None = None,
     ) -> None:
         self.path: str = file_url_to_path(script_path)
         self.wrapper_length: int = wrapper_length
@@ -390,6 +412,9 @@ class V8ToIstanbul:
         self._raw_source_map_override = raw_source_map
         self.exclude_path = exclude_path or (lambda _p: False)
         self._honor_istanbul_ignore = honor_istanbul_ignore
+        self._source_root_resolved: Path | None = (
+            source_root.resolve() if source_root is not None else None
+        )
 
         self.branches: dict[str, list[CovBranch]] = {}
         self.functions: dict[str, list[CovFunction]] = {}
@@ -399,18 +424,29 @@ class V8ToIstanbul:
         self.source_transpiled: CovSource | None = None
         self.all: bool = False
 
+    def _read_contained_text(self, target: Path) -> str:
+        if self._source_root_resolved is not None and not _is_within_root(
+            target, self._source_root_resolved
+        ):
+            raise PermissionError(f"Refusing to read path outside source_root: {target}")
+        return target.read_text(encoding="utf-8", errors="replace")
+
     def load(self) -> None:
         """Load script source and optional inline/external Source Map v3."""
         script_file = Path(self.path)
         raw_source = (
             self._source_text_override
             if self._source_text_override is not None
-            else script_file.read_text(encoding="utf-8", errors="replace")
+            else self._read_contained_text(script_file)
         )
         self.raw_source_map = (
             self._raw_source_map_override
             if self._raw_source_map_override is not None
-            else extract_sourcemap_from_source(raw_source, script_file)
+            else extract_sourcemap_from_source(
+                raw_source,
+                script_file,
+                source_root=self._source_root_resolved,
+            )
         )
 
         if self.raw_source_map is not None:
@@ -432,9 +468,9 @@ class V8ToIstanbul:
                             self.raw_source_map, src_entry, script_file
                         )
                         try:
-                            content = Path(resolved).read_text(
-                                encoding="utf-8", errors="replace"
-                            )
+                            content = self._read_contained_text(Path(resolved))
+                        except PermissionError:
+                            continue
                         except OSError:
                             content = ""
                     self.cov_sources.append(
@@ -470,9 +506,7 @@ class V8ToIstanbul:
                 elif sm.sources_content and sm.sources_content[0] is not None:
                     orig_raw = sm.sources_content[0]
                 else:
-                    orig_raw = Path(self.path).read_text(
-                        encoding="utf-8", errors="replace"
-                    )
+                    orig_raw = self._read_contained_text(Path(self.path))
                 self.cov_sources = [
                     (
                         self.path,
@@ -678,7 +712,19 @@ def _source_from_cache_entry(
     line_lengths = cache_entry.get("lineLengths")
     fake_source: str | None = None
     if isinstance(line_lengths, list):
-        fake_source = "".join("." * int(length) + "\n" for length in line_lengths)
+        if len(line_lengths) > _MAX_SYNTHETIC_LINES:
+            return (data, None)
+        chunks: list[str] = []
+        total_chars = 0
+        for raw_len in line_lengths:
+            length = _strict_nonneg_int(raw_len)
+            if length is None or length > _MAX_SYNTHETIC_LINE_LEN:
+                return (data, None)
+            total_chars += length + 1
+            if total_chars > _MAX_SYNTHETIC_SOURCE_CHARS:
+                return (data, None)
+            chunks.append("." * length + "\n")
+        fake_source = "".join(chunks)
     return (data, fake_source)
 
 
@@ -692,6 +738,7 @@ def parse_v8_coverage(
 ) -> CoverageReport:
     """Parse a raw Node V8 coverage JSON file or NODE_V8_COVERAGE directory into a CoverageReport."""
     target = Path(path_or_dir)
+    single_file = False
     json_files: list[Path]
     if target.is_dir():
         json_files = sorted(
@@ -699,18 +746,28 @@ def parse_v8_coverage(
         )
     elif target.is_file():
         json_files = [target]
+        single_file = True
     else:
         raise FileNotFoundError(f"V8 coverage path does not exist: {target}")
 
+    root_resolved = source_root.resolve() if source_root is not None else None
     process_covs: list[V8ProcessCov] = []
     source_map_cache: dict[str, dict[str, Any]] = {}
 
     for jf in json_files:
         try:
-            payload = json.loads(jf.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            payload = json.loads(jf.read_text(encoding="utf-8-sig"))
+        except ValueError as exc:
+            if single_file:
+                raise ValueError(f"Corrupt V8 coverage JSON file: {jf}") from exc
+            continue
+        except OSError:
+            if single_file:
+                raise
             continue
         if not isinstance(payload, dict) or not isinstance(payload.get("result"), list):
+            if single_file:
+                raise ValueError(f"Not a V8 coverage JSON file (missing 'result' list): {jf}")
             continue
         raw_smc = payload.get("source-map-cache")
         if isinstance(raw_smc, dict):
@@ -725,7 +782,10 @@ def parse_v8_coverage(
             if _should_skip_v8_url(sc.url, exclude_node_modules=exclude_node_modules):
                 continue
             sc.url = file_url_to_path(sc.url)
-            if not os.path.isfile(sc.url) and sc.url not in source_map_cache:
+            in_cache = sc.url in source_map_cache
+            if root_resolved is not None and not _is_within_root(Path(sc.url), root_resolved):
+                continue
+            if not in_cache and not os.path.isfile(sc.url):
                 continue
             filtered_scripts.append(sc)
         if filtered_scripts:
@@ -743,6 +803,7 @@ def parse_v8_coverage(
             source_text=fake_src,
             raw_source_map=raw_sm,
             honor_istanbul_ignore=honor_istanbul_ignore,
+            source_root=root_resolved,
         )
         try:
             converter.load()

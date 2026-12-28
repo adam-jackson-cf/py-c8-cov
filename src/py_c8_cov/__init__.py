@@ -34,7 +34,7 @@ from .resolver import WorkspaceResolver, parse_jsonc, parse_pnpm_workspace_yaml
 from .sourcemap import SourceMapV3, decode_vlq_segment
 from .v8_engine import V8ToIstanbul, parse_v8_coverage
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "AnalysisMode",

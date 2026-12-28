@@ -25,7 +25,7 @@ def parse_lcov(
 ) -> CoverageReport:
     """Parse an LCOV file (Bun, c8, Vitest, Jest) into a normalized CoverageReport."""
     file_path = Path(path)
-    text = file_path.read_text(encoding="utf-8", errors="replace")
+    text = file_path.read_text(encoding="utf-8-sig", errors="replace")
     return parse_lcov_text(text, source_root=source_root, artifact_label=str(file_path))
 
 
@@ -36,6 +36,8 @@ def parse_lcov_text(
     artifact_label: str = "<memory>",
 ) -> CoverageReport:
     """Parse raw LCOV text into a normalized CoverageReport."""
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
     files: dict[str, FileCoverage] = {}
 
     cur_sf: str | None = None
@@ -135,14 +137,14 @@ def parse_lcov_text(
             parts = line[3:].split(",")
             if len(parts) >= 2:
                 ln = _parse_int(parts[0], -1)
-                hits = _parse_int(parts[1], 0)
+                hits = max(0, _parse_int(parts[1], 0))
                 if ln > 0:
                     line_hits[ln] = line_hits.get(ln, 0) + hits
         elif line.startswith("FN:"):
             body = line[3:]
             comma = body.find(",")
             if comma > 0:
-                ln = _parse_int(body[:comma], 0)
+                ln = max(0, _parse_int(body[:comma], 0))
                 name = body[comma + 1 :].strip()
                 if name:
                     fn_lines[name] = ln
@@ -151,31 +153,31 @@ def parse_lcov_text(
             body = line[5:]
             comma = body.find(",")
             if comma > 0:
-                hits = _parse_int(body[:comma], 0)
+                hits = max(0, _parse_int(body[:comma], 0))
                 name = body[comma + 1 :].strip()
                 if name:
                     fn_counts[name] = fn_counts.get(name, 0) + hits
         elif line.startswith("BRDA:"):
             parts = line[5:].split(",")
             if len(parts) >= 4:
-                ln = _parse_int(parts[0], 0)
-                block = _parse_int(parts[1], 0)
-                branch = _parse_int(parts[2], 0)
-                taken = _parse_int(parts[3], 0)
+                ln = max(0, _parse_int(parts[0], 0))
+                block = max(0, _parse_int(parts[1], 0))
+                branch = max(0, _parse_int(parts[2], 0))
+                taken = max(0, _parse_int(parts[3], 0))
                 bkey = (ln, block, branch)
                 branch_hits[bkey] = branch_hits.get(bkey, 0) + taken
         elif line.startswith("LF:"):
-            lf_val = _parse_int(line[3:], 0)
+            lf_val = max(0, _parse_int(line[3:], 0))
         elif line.startswith("LH:"):
-            lh_val = _parse_int(line[3:], 0)
+            lh_val = max(0, _parse_int(line[3:], 0))
         elif line.startswith("FNF:"):
-            fnf_val = _parse_int(line[4:], 0)
+            fnf_val = max(0, _parse_int(line[4:], 0))
         elif line.startswith("FNH:"):
-            fnh_val = _parse_int(line[4:], 0)
+            fnh_val = max(0, _parse_int(line[4:], 0))
         elif line.startswith("BRF:"):
-            brf_val = _parse_int(line[4:], 0)
+            brf_val = max(0, _parse_int(line[4:], 0))
         elif line.startswith("BRH:"):
-            brh_val = _parse_int(line[4:], 0)
+            brh_val = max(0, _parse_int(line[4:], 0))
 
     if cur_sf is not None:
         flush_record()

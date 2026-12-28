@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -346,6 +347,14 @@ def merge_process_covs(process_covs: list[V8ProcessCov]) -> V8ProcessCov:
     return V8ProcessCov(result=result)
 
 
+def _strict_nonneg_int(val: Any) -> int | None:
+    if type(val) is int:
+        return val if val >= 0 else None
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer() and val >= 0:
+        return int(val)
+    return None
+
+
 def parse_raw_v8_process_cov(payload: dict[str, Any]) -> V8ProcessCov:
     """Parse a raw Node V8 coverage JSON dict into a V8ProcessCov."""
     raw_results = payload.get("result")
@@ -357,21 +366,30 @@ def parse_raw_v8_process_cov(payload: dict[str, Any]) -> V8ProcessCov:
             continue
         url = str(item.get("url") or "")
         script_id = str(item.get("scriptId") or "0")
-        raw_funcs = item.get("functions") or []
+        raw_funcs = item.get("functions")
+        if not isinstance(raw_funcs, list):
+            raw_funcs = []
         funcs: list[V8FunctionCov] = []
         for fn in raw_funcs:
             if not isinstance(fn, dict):
                 continue
-            raw_ranges = fn.get("ranges") or []
+            raw_ranges = fn.get("ranges")
+            if not isinstance(raw_ranges, list):
+                raw_ranges = []
             ranges: list[V8RangeCov] = []
             for rng in raw_ranges:
                 if not isinstance(rng, dict):
                     continue
+                s_off = _strict_nonneg_int(rng.get("startOffset", 0))
+                e_off = _strict_nonneg_int(rng.get("endOffset", 0))
+                cnt = _strict_nonneg_int(rng.get("count", 0))
+                if s_off is None or e_off is None or cnt is None:
+                    continue
                 ranges.append(
                     V8RangeCov(
-                        start_offset=int(rng.get("startOffset", 0)),
-                        end_offset=int(rng.get("endOffset", 0)),
-                        count=int(rng.get("count", 0)),
+                        start_offset=s_off,
+                        end_offset=e_off,
+                        count=cnt,
                     )
                 )
             if ranges:

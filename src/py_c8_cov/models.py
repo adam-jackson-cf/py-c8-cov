@@ -72,14 +72,16 @@ class IstanbulFileData:
         """Compute line hit counts from statementMap & s (matching istanbul-lib-coverage)."""
         line_map: dict[int, int] = {}
         for st_id, count in self.s.items():
+            if type(count) is not int or count < 0:
+                continue
             loc = self.statement_map.get(st_id)
-            if loc is None:
+            if not isinstance(loc, dict):
                 continue
             start = loc.get("start")
             if not isinstance(start, dict):
                 continue
             line_no = start.get("line")
-            if not isinstance(line_no, int):
+            if type(line_no) is not int or line_no <= 0:
                 continue
             prev = line_map.get(line_no)
             if prev is None or prev < count:

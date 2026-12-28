@@ -5,6 +5,11 @@ All notable changes to `py-c8-cov` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-28
+
+### Fixed
+- **`merge_script_covs` empty/degenerate range handling (`v8_merge.py`):** Filter out degenerate spans (`end_offset <= start_offset`) and drop functions whose ranges become empty before keying and sorting in `merge_script_covs`, and guard `_func_sort_key` against empty `ranges` for direct programmatic callers.
+
 ## [0.1.2] - 2026-12-28
 
 ### Fixed

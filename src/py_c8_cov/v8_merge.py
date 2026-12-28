@@ -47,6 +47,8 @@ def _range_sort_key(r: V8RangeCov) -> tuple[int, int]:
 
 
 def _func_sort_key(f: V8FunctionCov) -> tuple[int, int]:
+    if not f.ranges:
+        return (0, 0)
     root = f.ranges[0]
     return (root.start_offset, -root.end_offset)
 
@@ -346,19 +348,25 @@ def merge_script_covs(script_covs: list[V8ScriptCov]) -> V8ScriptCov:
     """Merge script coverages sharing the same URL."""
     if len(script_covs) == 1:
         merged = script_covs[0]
+        kept: list[V8FunctionCov] = []
         for fn in merged.functions:
             normalize_function_cov(fn)
-        merged.functions.sort(key=_func_sort_key)
+            if fn.ranges:
+                kept.append(fn)
+        kept.sort(key=_func_sort_key)
+        merged.functions = kept
         return merged
 
     first = script_covs[0]
     range_to_funcs: dict[tuple[int, int], list[V8FunctionCov]] = {}
     for sc in script_covs:
         for fn in sc.functions:
-            if not fn.ranges:
+            valid = [r for r in fn.ranges if r.end_offset > r.start_offset]
+            if not valid:
                 continue
-            fn.ranges.sort(key=_range_sort_key)
-            key = (fn.ranges[0].start_offset, fn.ranges[0].end_offset)
+            valid.sort(key=_range_sort_key)
+            fn.ranges = valid
+            key = (valid[0].start_offset, valid[0].end_offset)
             existing = range_to_funcs.get(key)
             if existing is None or (not existing[0].is_block_coverage and fn.is_block_coverage):
                 range_to_funcs[key] = [fn]
@@ -367,7 +375,9 @@ def merge_script_covs(script_covs: list[V8ScriptCov]) -> V8ScriptCov:
             else:
                 existing.append(fn)
 
-    merged_funcs = [merge_function_covs(group) for group in range_to_funcs.values()]
+    merged_funcs = [
+        mf for group in range_to_funcs.values() if (mf := merge_function_covs(group)).ranges
+    ]
     merged_funcs.sort(key=_func_sort_key)
     return V8ScriptCov(script_id=first.script_id, url=first.url, functions=merged_funcs)
 

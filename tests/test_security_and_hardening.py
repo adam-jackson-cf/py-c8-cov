@@ -26,6 +26,7 @@ from py_c8_cov.v8_merge import (
     V8ScriptCov,
     _merge_range_trees,
     merge_process_covs,
+    merge_script_covs,
     parse_raw_v8_process_cov,
 )
 
@@ -599,3 +600,49 @@ def test_parse_v8_directory_skips_symlinked_json_files(tmp_path: Path) -> None:
     rep = parse_v8_coverage(v8_dir, source_root=repo)
     assert list(rep.files.keys()) == ["real.js"]
     assert "other.js" not in rep.files
+
+
+def test_merge_script_covs_drops_empty_and_degenerate_ranges() -> None:
+    """Direct merge_script_covs callers with only-degenerate or leading (0, 0) spans must not IndexError or mis-key."""
+    # Single script with one degenerate-only function and one valid function
+    single = merge_script_covs(
+        [
+            V8ScriptCov(
+                script_id="1",
+                url="/app/a.js",
+                functions=[
+                    V8FunctionCov("empty_fn", [V8RangeCov(0, 0, 1), V8RangeCov(5, 2, 0)], True),
+                    V8FunctionCov("valid_fn", [V8RangeCov(0, 0, 1), V8RangeCov(10, 40, 2)], True),
+                ],
+            )
+        ]
+    )
+    assert [f.function_name for f in single.functions] == ["valid_fn"]
+    assert [(r.start_offset, r.end_offset, r.count) for r in single.functions[0].ranges] == [
+        (10, 40, 2)
+    ]
+
+    # Multiple scripts where one has leading (0, 0) degenerate span before its real (10, 40) root
+    multi = merge_script_covs(
+        [
+            V8ScriptCov(
+                script_id="1",
+                url="/app/b.js",
+                functions=[
+                    V8FunctionCov("dead", [V8RangeCov(0, 0, 1)], True),
+                    V8FunctionCov("fn", [V8RangeCov(0, 0, 0), V8RangeCov(10, 40, 1)], True),
+                ],
+            ),
+            V8ScriptCov(
+                script_id="2",
+                url="/app/b.js",
+                functions=[
+                    V8FunctionCov("fn", [V8RangeCov(10, 40, 3)], True),
+                ],
+            ),
+        ]
+    )
+    assert [f.function_name for f in multi.functions] == ["fn"]
+    assert [(r.start_offset, r.end_offset, r.count) for r in multi.functions[0].ranges] == [
+        (10, 40, 4)
+    ]

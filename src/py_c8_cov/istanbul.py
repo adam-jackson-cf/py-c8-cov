@@ -128,12 +128,12 @@ def _merge_int_prop(
     a_items: dict[str, tuple[int, dict[str, Any]]] = {}
     for k, hits in a_hits.items():
         item = a_map.get(k)
-        if item is not None:
+        if isinstance(item, dict):
             a_items[item_key(item)] = (hits, item)
     b_items: dict[str, tuple[int, dict[str, Any]]] = {}
     for k, hits in b_hits.items():
         item = b_map.get(k)
-        if item is not None:
+        if isinstance(item, dict):
             b_items[item_key(item)] = (hits, item)
 
     merged: dict[str, tuple[int, dict[str, Any]]] = {}
@@ -179,17 +179,17 @@ def _merge_branch_prop(
         loc = _get_loc(item)
         if loc is not None:
             return _key_from_loc(loc)
-        return json.dumps(item, sort_keys=True)
+        return json.dumps(item, sort_keys=True, default=str)
 
     a_items: dict[str, tuple[list[int], dict[str, Any]]] = {}
     for k, hits in a_hits.items():
         item = a_map.get(k)
-        if item is not None:
+        if isinstance(item, dict):
             a_items[key_fn(item)] = (list(hits), item)
     b_items: dict[str, tuple[list[int], dict[str, Any]]] = {}
     for k, hits in b_hits.items():
         item = b_map.get(k)
-        if item is not None:
+        if isinstance(item, dict):
             b_items[key_fn(item)] = (list(hits), item)
 
     merged: dict[str, tuple[list[int], dict[str, Any]]] = {}
@@ -222,6 +222,22 @@ def _merge_branch_prop(
     return (out_hits, out_map)
 
 
+def _stmt_item_key(item: dict[str, Any]) -> str:
+    if _is_loc(item):
+        return _key_from_loc(item)
+    return json.dumps(item, sort_keys=True, default=str)
+
+
+def _fn_item_key(item: dict[str, Any]) -> str:
+    loc = item.get("loc")
+    if _is_loc(loc):
+        return _key_from_loc(loc)  # type: ignore[arg-type]
+    decl = item.get("decl")
+    if _is_loc(decl):
+        return _key_from_loc(decl)  # type: ignore[arg-type]
+    return json.dumps(item, sort_keys=True, default=str)
+
+
 def merge_istanbul_file_data(
     a: IstanbulFileData,
     b: IstanbulFileData,
@@ -233,14 +249,14 @@ def merge_istanbul_file_data(
         return b
 
     s_hits, s_map = _merge_int_prop(
-        a.s, a.statement_map, b.s, b.statement_map, _key_from_loc
+        a.s, a.statement_map, b.s, b.statement_map, _stmt_item_key
     )
     f_hits, f_map = _merge_int_prop(
         a.f,
         a.fn_map,
         b.f,
         b.fn_map,
-        lambda item: _key_from_loc(item["loc"]) if _is_loc(item.get("loc")) else _key_from_loc(item["decl"]),
+        _fn_item_key,
     )
     b_hits, b_map = _merge_branch_prop(a.b, a.branch_map, b.b, b.branch_map)
 

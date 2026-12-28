@@ -6,7 +6,7 @@ from typing import Any
 
 from .models import CoverageReport
 
-PACKAGE_VERSION = "0.1.1"
+PACKAGE_VERSION = "0.1.2"
 
 
 def to_istanbul_summary_json(report: CoverageReport) -> dict[str, Any]:

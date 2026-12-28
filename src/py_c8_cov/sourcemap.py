@@ -25,6 +25,8 @@ def _strict_nonneg_int(val: Any, default: int = 0) -> int:
 
 GREATEST_LOWER_BOUND = 1
 LEAST_UPPER_BOUND = -1
+MAX_SOURCEMAP_SECTION_DEPTH = 16
+MAX_SOURCEMAP_LINE = 2_000_000
 
 _B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 _B64_DECODE: dict[str, int] = {ch: idx for idx, ch in enumerate(_B64_CHARS)}
@@ -88,7 +90,11 @@ type _Seg = tuple[int, int, int, int, int]
 class SourceMapV3:
     """Source Map v3 decoder supporting original & generated position lookups."""
 
-    def __init__(self, raw_map: dict[str, Any]) -> None:
+    def __init__(self, raw_map: dict[str, Any], *, _depth: int = 0) -> None:
+        if _depth > MAX_SOURCEMAP_SECTION_DEPTH:
+            raise ValueError(
+                f"Source map section nesting exceeds maximum depth ({MAX_SOURCEMAP_SECTION_DEPTH})"
+            )
         self.raw: dict[str, Any] = raw_map
         self.file: str | None = (
             str(raw_map["file"]) if raw_map.get("file") is not None else None
@@ -104,7 +110,7 @@ class SourceMapV3:
         self._by_source: dict[int, tuple[list[tuple[int, int]], list[tuple[int, int, int, int]]]] | None = None
 
         if "sections" in raw_map and isinstance(raw_map["sections"], list):
-            self._load_indexed(raw_map["sections"])
+            self._load_indexed(raw_map["sections"], _depth=_depth)
         else:
             self._load_standard(raw_map)
 
@@ -123,9 +129,13 @@ class SourceMapV3:
             raw_names = []
         self.names = [str(nm) for nm in raw_names]
         mappings_str = str(raw_map.get("mappings") or "")
+        if mappings_str.count(";") > MAX_SOURCEMAP_LINE:
+            raise ValueError(
+                f"Source map line count exceeds maximum ({MAX_SOURCEMAP_LINE})"
+            )
         self._lines = self._decode_mappings(mappings_str)
 
-    def _load_indexed(self, sections: list[Any]) -> None:
+    def _load_indexed(self, sections: list[Any], *, _depth: int = 0) -> None:
         has_any_content = False
         sc_accum: list[str | None] = []
         for section in sections:
@@ -135,10 +145,14 @@ class SourceMapV3:
             offset = raw_offset if isinstance(raw_offset, dict) else {}
             line_off = _strict_nonneg_int(offset.get("line"), 0)
             col_off = _strict_nonneg_int(offset.get("column"), 0)
+            if line_off > MAX_SOURCEMAP_LINE:
+                raise ValueError(
+                    f"Source map section offset.line ({line_off}) exceeds maximum ({MAX_SOURCEMAP_LINE})"
+                )
             sub = section.get("map")
             if not isinstance(sub, dict):
                 continue
-            sub_map = SourceMapV3(sub)
+            sub_map = SourceMapV3(sub, _depth=_depth + 1)
             src_base = len(self.sources)
             name_base = len(self.names)
             self.sources.extend(sub_map.sources)
@@ -151,6 +165,10 @@ class SourceMapV3:
 
             for rel_line, segs in enumerate(sub_map._lines):
                 target_line = line_off + rel_line
+                if target_line > MAX_SOURCEMAP_LINE:
+                    raise ValueError(
+                        f"Source map target line ({target_line}) exceeds maximum ({MAX_SOURCEMAP_LINE})"
+                    )
                 while len(self._lines) <= target_line:
                     self._lines.append([])
                 extra_col = col_off if rel_line == 0 else 0

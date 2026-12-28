@@ -61,11 +61,13 @@ class RangeTree:
     children: list[RangeTree] = field(default_factory=list)
 
     @classmethod
-    def from_sorted_ranges(cls, ranges: list[V8RangeCov]) -> RangeTree:
-        """Build a RangeTree from pre-order sorted V8 ranges."""
+    def from_sorted_ranges(cls, ranges: list[V8RangeCov]) -> RangeTree | None:
+        """Build a RangeTree from pre-order sorted V8 ranges, ignoring degenerate spans."""
         root: RangeTree | None = None
         stack: list[tuple[RangeTree, int]] = []
         for rng in ranges:
+            if rng.end_offset <= rng.start_offset:
+                continue
             node = cls(rng.start_offset, rng.end_offset, rng.count, [])
             if root is None:
                 root = node
@@ -80,10 +82,11 @@ class RangeTree:
                 stack.pop()
                 if not stack:
                     break
+            if not stack:
+                continue
             node.delta -= parent_count
             parent.children.append(node)
             stack.append((node, rng.count))
-        assert root is not None
         return root
 
     def normalize(self) -> None:
@@ -209,11 +212,15 @@ def _merge_range_trees(trees: list[RangeTree]) -> RangeTree:
         return trees[0]
     first = trees[0]
     delta = sum(t.delta for t in trees)
-    children = _merge_range_tree_children(trees)
+    children = _merge_range_tree_children(trees, parent_span=(first.start, first.end))
     return RangeTree(first.start, first.end, delta, children)
 
 
-def _merge_range_tree_children(parent_trees: list[RangeTree]) -> list[RangeTree]:
+def _merge_range_tree_children(
+    parent_trees: list[RangeTree],
+    *,
+    parent_span: tuple[int, int] | None = None,
+) -> list[RangeTree]:
     result: list[RangeTree] = []
     queue = _StartEventQueue.from_parent_trees(parent_trees)
     parent_to_nested: dict[int, list[RangeTree]] = {}
@@ -223,6 +230,11 @@ def _merge_range_tree_children(parent_trees: list[RangeTree]) -> list[RangeTree]
     def flush_open() -> None:
         nonlocal open_start, open_end
         assert open_start is not None and open_end is not None
+        if open_end <= open_start:
+            parent_to_nested.clear()
+            open_start = None
+            open_end = None
+            return
         matching: list[RangeTree] = []
         for nested in parent_to_nested.values():
             if (
@@ -234,7 +246,16 @@ def _merge_range_tree_children(parent_trees: list[RangeTree]) -> list[RangeTree]
             else:
                 matching.append(RangeTree(open_start, open_end, 0, nested))
         parent_to_nested.clear()
-        result.append(_merge_range_trees(matching))
+        # Guard against non-shrinking intervals that would otherwise recurse infinitely
+        if (
+            parent_span is not None
+            and open_start <= parent_span[0]
+            and open_end >= parent_span[1]
+        ):
+            total_delta = sum(t.delta for t in matching)
+            result.append(RangeTree(open_start, open_end, total_delta, []))
+        else:
+            result.append(_merge_range_trees(matching))
         open_start = None
         open_end = None
 
@@ -242,14 +263,18 @@ def _merge_range_tree_children(parent_trees: list[RangeTree]) -> list[RangeTree]
         event = queue.next_event()
         if event is None:
             break
-        ev_offset, ev_trees = event
+        ev_offset, raw_ev_trees = event
+        # Skip zero-length or inverted child intervals
+        ev_trees = [(p_idx, t) for p_idx, t in raw_ev_trees if t.end > t.start]
+        if not ev_trees:
+            continue
         if open_end is not None and open_end <= ev_offset:
             flush_open()
         if open_start is None:
-            end_val = ev_offset + 1
+            end_val = max(tree.end for _, tree in ev_trees)
+            if end_val <= ev_offset:
+                continue
             for parent_idx, tree in ev_trees:
-                if tree.end > end_val:
-                    end_val = tree.end
                 parent_to_nested.setdefault(parent_idx, []).append(tree)
             queue.set_pending_offset(end_val)
             open_start = ev_offset
@@ -257,7 +282,7 @@ def _merge_range_tree_children(parent_trees: list[RangeTree]) -> list[RangeTree]
         else:
             assert open_end is not None
             for parent_idx, tree in ev_trees:
-                if tree.end > open_end:
+                if tree.end > open_end and tree.start < open_end:
                     right = tree.split(open_end)
                     queue.push_pending_tree((parent_idx, right))
                 parent_to_nested.setdefault(parent_idx, []).append(tree)
@@ -269,10 +294,15 @@ def _merge_range_tree_children(parent_trees: list[RangeTree]) -> list[RangeTree]
 
 def normalize_function_cov(func_cov: V8FunctionCov) -> None:
     """Sort and normalize a function's V8 coverage ranges."""
-    if not func_cov.ranges:
+    valid = [r for r in func_cov.ranges if r.end_offset > r.start_offset]
+    if not valid:
+        func_cov.ranges = []
         return
-    func_cov.ranges.sort(key=_range_sort_key)
-    tree = RangeTree.from_sorted_ranges(func_cov.ranges)
+    valid.sort(key=_range_sort_key)
+    tree = RangeTree.from_sorted_ranges(valid)
+    if tree is None:
+        func_cov.ranges = []
+        return
     tree.normalize()
     func_cov.ranges = tree.to_ranges()
 
@@ -286,8 +316,20 @@ def merge_function_covs(func_covs: list[V8FunctionCov]) -> V8FunctionCov:
 
     trees: list[RangeTree] = []
     for fc in func_covs:
-        fc.ranges.sort(key=_range_sort_key)
-        trees.append(RangeTree.from_sorted_ranges(fc.ranges))
+        valid = [r for r in fc.ranges if r.end_offset > r.start_offset]
+        if not valid:
+            continue
+        valid.sort(key=_range_sort_key)
+        tree = RangeTree.from_sorted_ranges(valid)
+        if tree is not None:
+            trees.append(tree)
+
+    if not trees:
+        return V8FunctionCov(
+            function_name=func_covs[0].function_name,
+            ranges=[],
+            is_block_coverage=False,
+        )
 
     merged_tree = _merge_range_trees(trees)
     merged_tree.normalize()
@@ -383,7 +425,7 @@ def parse_raw_v8_process_cov(payload: dict[str, Any]) -> V8ProcessCov:
                 s_off = _strict_nonneg_int(rng.get("startOffset", 0))
                 e_off = _strict_nonneg_int(rng.get("endOffset", 0))
                 cnt = _strict_nonneg_int(rng.get("count", 0))
-                if s_off is None or e_off is None or cnt is None:
+                if s_off is None or e_off is None or cnt is None or e_off <= s_off:
                     continue
                 ranges.append(
                     V8RangeCov(

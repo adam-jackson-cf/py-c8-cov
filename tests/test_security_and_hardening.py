@@ -18,7 +18,16 @@ from py_c8_cov import (
     parse_v8_coverage,
 )
 from py_c8_cov.v8_engine import _source_from_cache_entry
-from py_c8_cov.v8_merge import parse_raw_v8_process_cov
+from py_c8_cov.v8_merge import (
+    RangeTree,
+    V8FunctionCov,
+    V8ProcessCov,
+    V8RangeCov,
+    V8ScriptCov,
+    _merge_range_trees,
+    merge_process_covs,
+    parse_raw_v8_process_cov,
+)
 
 # --- Item 1: Istanbul JSON hardening ---
 
@@ -395,3 +404,198 @@ def test_discover_coverage_artifacts_skips_symlinks(tmp_path: Path) -> None:
 
     discovered = discover_coverage_artifacts(repo)
     assert discovered == [real_lcov.resolve()]
+
+
+# --- v0.1.2 Round 2 regression tests ---
+
+
+def test_v8_zero_length_and_inverted_ranges_no_recursion_error() -> None:
+    """Zero-length (start==end) or inverted (end<start) ranges across duplicate URLs must not recurse infinitely."""
+    payload = {
+        "result": [
+            {
+                "scriptId": "1",
+                "url": "file:///app/dup.js",
+                "functions": [
+                    {
+                        "functionName": "fn",
+                        "isBlockCoverage": True,
+                        "ranges": [
+                            {"startOffset": 0, "endOffset": 50, "count": 1},
+                            {"startOffset": 10, "endOffset": 10, "count": 0},
+                            {"startOffset": 30, "endOffset": 20, "count": 0},
+                        ],
+                    }
+                ],
+            },
+            {
+                "scriptId": "2",
+                "url": "file:///app/dup.js",
+                "functions": [
+                    {
+                        "functionName": "fn",
+                        "isBlockCoverage": True,
+                        "ranges": [
+                            {"startOffset": 0, "endOffset": 50, "count": 1},
+                            {"startOffset": 10, "endOffset": 10, "count": 0},
+                            {"startOffset": 25, "endOffset": 15, "count": 0},
+                        ],
+                    }
+                ],
+            },
+        ]
+    }
+    pcov = parse_raw_v8_process_cov(payload)
+    merged = merge_process_covs([pcov])
+    assert len(merged.result) == 1
+    ranges = merged.result[0].functions[0].ranges
+    assert [(r.start_offset, r.end_offset, r.count) for r in ranges] == [(0, 50, 2)]
+
+    # Direct RangeTree / merge_process_covs defense-in-depth with degenerate child nodes
+    t1 = RangeTree(0, 50, 1, [RangeTree(10, 10, -1, [])])
+    t2 = RangeTree(0, 50, 1, [RangeTree(10, 10, -1, [])])
+    merged_tree = _merge_range_trees([t1, t2])
+    assert (merged_tree.start, merged_tree.end, merged_tree.delta) == (0, 50, 2)
+
+    p_direct = V8ProcessCov(
+        result=[
+            V8ScriptCov(
+                script_id="1",
+                url="/app/x.js",
+                functions=[
+                    V8FunctionCov("f", [V8RangeCov(0, 20, 1), V8RangeCov(5, 5, 0)], True),
+                ],
+            ),
+            V8ScriptCov(
+                script_id="2",
+                url="/app/x.js",
+                functions=[
+                    V8FunctionCov("f", [V8RangeCov(0, 20, 1), V8RangeCov(5, 5, 0)], True),
+                ],
+            ),
+        ]
+    )
+    merged_direct = merge_process_covs([p_direct])
+    assert merged_direct.result[0].functions[0].ranges[0].count == 2
+
+
+def test_sourcemap_v3_indexed_oom_line_cap_and_depth_limit() -> None:
+    """Reject huge section offset.line (OOM DoS) and deep section nesting (RecursionError)."""
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        SourceMapV3(
+            {
+                "version": 3,
+                "sections": [
+                    {
+                        "offset": {"line": 1_000_000_000, "column": 0},
+                        "map": {"version": 3, "sources": ["a.ts"], "mappings": "AAAA"},
+                    }
+                ],
+            }
+        )
+
+    # Build 25-deep nested sections (> MAX_SOURCEMAP_SECTION_DEPTH=16)
+    nested: dict[str, object] = {"version": 3, "sources": ["leaf.ts"], "mappings": "AAAA"}
+    for _ in range(25):
+        nested = {"version": 3, "sections": [{"offset": {"line": 0, "column": 0}, "map": nested}]}
+    with pytest.raises(ValueError, match="nesting exceeds maximum depth"):
+        SourceMapV3(nested)
+
+
+def test_istanbul_duplicate_file_merge_with_malformed_locs(tmp_path: Path) -> None:
+    """Duplicate normalized file entries with missing/malformed loc/decl must not raise KeyError/TypeError."""
+    payload = {
+        "/github/workspace/src/dup.ts": {
+            "path": "/github/workspace/src/dup.ts",
+            "statementMap": {
+                "0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}},
+                "1": {"broken": True},
+            },
+            "s": {"0": 1, "1": 1},
+            "fnMap": {
+                "0": {"name": "noLocOrDecl"},
+            },
+            "f": {"0": 1},
+            "branchMap": {"0": {"bad": True}},
+            "b": {"0": [1]},
+        },
+        "/app/src/dup.ts": {
+            "path": "/app/src/dup.ts",
+            "statementMap": {
+                "0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}},
+                "1": {"start": "not-a-dict"},
+            },
+            "s": {"0": 2, "1": 1},
+            "fnMap": {
+                "0": {"name": "malformedDecl", "decl": "bad"},
+            },
+            "f": {"0": 3},
+            "branchMap": {"0": {"locations": ["not-a-loc"]}},
+            "b": {"0": [2]},
+        },
+    }
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "dup.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    p = tmp_path / "coverage-final.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+
+    rep = parse_istanbul_json(p, source_root=tmp_path)
+    assert "src/dup.ts" in rep.files
+    assert rep.files["src/dup.ts"].line_hits == {1: 3}
+
+
+def test_parse_v8_directory_skips_symlinked_json_files(tmp_path: Path) -> None:
+    """Symlinked .json files inside a NODE_V8_COVERAGE directory must be skipped."""
+    repo = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    v8_dir = repo / "v8_cov"
+    repo.mkdir()
+    outside.mkdir()
+    v8_dir.mkdir()
+
+    real_js = repo / "real.js"
+    real_js.write_text("export const a = 1;\n", encoding="utf-8")
+    other_js = repo / "other.js"
+    other_js.write_text("export const b = 2;\n", encoding="utf-8")
+
+    # Real coverage JSON in v8_dir
+    (v8_dir / "coverage-real.json").write_text(
+        json.dumps(
+            {
+                "result": [
+                    {
+                        "scriptId": "1",
+                        "url": real_js.as_uri(),
+                        "functions": [
+                            {"functionName": "", "isBlockCoverage": True, "ranges": [{"startOffset": 0, "endOffset": 19, "count": 1}]}
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Symlinked coverage JSON pointing outside v8_dir / repo
+    outside_cov = outside / "coverage-outside.json"
+    outside_cov.write_text(
+        json.dumps(
+            {
+                "result": [
+                    {
+                        "scriptId": "2",
+                        "url": other_js.as_uri(),
+                        "functions": [
+                            {"functionName": "", "isBlockCoverage": True, "ranges": [{"startOffset": 0, "endOffset": 19, "count": 1}]}
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (v8_dir / "coverage-symlink.json").symlink_to(outside_cov)
+
+    rep = parse_v8_coverage(v8_dir, source_root=repo)
+    assert list(rep.files.keys()) == ["real.js"]
+    assert "other.js" not in rep.files

@@ -738,11 +738,20 @@ def parse_v8_coverage(
 ) -> CoverageReport:
     """Parse a raw Node V8 coverage JSON file or NODE_V8_COVERAGE directory into a CoverageReport."""
     target = Path(path_or_dir)
+    root_resolved = source_root.resolve() if source_root is not None else None
     single_file = False
     json_files: list[Path]
     if target.is_dir():
+        dir_resolved = target.resolve()
+        enforce_root = root_resolved is not None and _is_within_root(target, root_resolved)
         json_files = sorted(
-            p for p in target.iterdir() if p.is_file() and p.suffix == ".json"
+            p
+            for p in target.iterdir()
+            if not p.is_symlink()
+            and p.is_file()
+            and p.suffix == ".json"
+            and _is_within_root(p, dir_resolved)
+            and (not enforce_root or (root_resolved is not None and _is_within_root(p, root_resolved)))
         )
     elif target.is_file():
         json_files = [target]
@@ -750,7 +759,6 @@ def parse_v8_coverage(
     else:
         raise FileNotFoundError(f"V8 coverage path does not exist: {target}")
 
-    root_resolved = source_root.resolve() if source_root is not None else None
     process_covs: list[V8ProcessCov] = []
     source_map_cache: dict[str, dict[str, Any]] = {}
 

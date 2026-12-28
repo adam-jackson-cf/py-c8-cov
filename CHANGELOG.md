@@ -5,6 +5,14 @@ All notable changes to `py-c8-cov` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-28
+
+### Fixed
+- **V8 range-merge recursion guard (`v8_merge.py`):** Reject zero-length and inverted V8 ranges (`endOffset <= startOffset`) in `parse_raw_v8_process_cov` and `RangeTree`, and guard `_merge_range_tree_children` against non-shrinking intervals so duplicate URL entries with degenerate ranges can never trigger `RecursionError`.
+- **SourceMapV3 indexed OOM & depth bounds (`sourcemap.py`):** Cap `offset.line` / `target_line` (`MAX_SOURCEMAP_LINE = 2_000_000`) and nested `sections` depth (`MAX_SOURCEMAP_SECTION_DEPTH = 16`), raising `ValueError` instead of OOM or `RecursionError`.
+- **Istanbul duplicate-file merge hardening (`istanbul.py`):** Guard malformed `statementMap`/`fnMap`/`branchMap` entries during `merge_istanbul_file_data` so missing `loc`/`decl` fields never raise `KeyError`/`TypeError`.
+- **V8 directory symlink safety (`v8_engine.py`):** Skip symlinked `.json` files and enforce directory/root containment when reading a `NODE_V8_COVERAGE` directory.
+
 ## [0.1.1] - 2026-12-28
 
 ### Fixed

@@ -212,6 +212,7 @@ class CoverageReport:
     test_files: tuple[str, ...] = ()
     non_production_files: tuple[str, ...] = ()
     test_harnesses: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
     summary: CoverageSummary = field(default_factory=CoverageSummary)
 
     def recompute_summary(self) -> CoverageSummary:

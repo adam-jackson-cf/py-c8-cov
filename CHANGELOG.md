@@ -5,6 +5,13 @@ All notable changes to `py-c8-cov` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Opt-in runtime coverage runner (`runner.py`, `analyzer.py`, `cli.py`):** Added `collect_coverage(repo_root, *, runner=None, timeout_seconds=300.0)`, `detect_test_runner(repo_root)`, `analyze_repository(..., run_tests=False, timeout_seconds=300.0, test_runner=None)`, and CLI flags `--run-tests`, `--timeout`, `--runner` on `py-c8-cov analyze`.
+- **Auto-detection & temp-dir isolation:** Default `run_tests` remains strictly `False`. When opted in and no runtime coverage artifact exists, auto-detects Vitest, Jest, Bun, `c8`, or `node --test` (with `NODE_V8_COVERAGE`) from `package.json`/configs, writes coverage artifacts exclusively into an ephemeral temporary directory (zero target repo pollution), and fails closed with structured `warnings` on missing runner, timeout, non-zero exit, or missing output without ever fabricating static percentages (`coverage_pct=None`).
+- **Structured `warnings` field:** Added `warnings: tuple[str, ...]` to `CoverageReport` (merged across `merge_reports` and emitted in `to_enaible_json` and `to_text_summary`).
+
 ## [0.1.5] - 2026-12-28
 
 ### Fixed

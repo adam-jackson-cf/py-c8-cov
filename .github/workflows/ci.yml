@@ -62,7 +62,7 @@ jobs:
       - name: Install c8 oracle CLI
         run: npm install -g c8 && c8 --help | head -n 5 && node --version && bun --version
       - name: Run live differential parity against real c8 (Node V8) and Bun
-        run: uv run pytest -v tests/test_live_oracle_parity.py -k "not agent_introspection"
+        run: uv run pytest -v tests/test_live_oracle_parity.py tests/test_runner.py -k "not agent_introspection"
 
   build-and-verify:
     runs-on: ubuntu-latest

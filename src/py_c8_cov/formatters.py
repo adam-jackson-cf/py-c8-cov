@@ -6,7 +6,7 @@ from typing import Any
 
 from .models import CoverageReport
 
-PACKAGE_VERSION = "0.1.5"
+PACKAGE_VERSION = "0.2.0"
 
 
 def to_istanbul_summary_json(report: CoverageReport) -> dict[str, Any]:
@@ -176,6 +176,10 @@ def to_text_summary(report: CoverageReport) -> str:
         out.append(f"  Test files : {len(report.test_files)}")
     if report.non_production_files:
         out.append(f"  Non-prod   : {len(report.non_production_files)} excluded")
+    if report.warnings:
+        out.append("  Warnings:")
+        for w in report.warnings:
+            out.append(f"    - {w}")
     return "\n".join(out) + "\n"
 
 
@@ -221,6 +225,7 @@ def to_enaible_json(report: CoverageReport) -> dict[str, Any]:
         "mode": report.mode,
         "artifacts": list(report.artifacts),
         "test_harnesses": list(report.test_harnesses),
+        "warnings": list(report.warnings),
         "summary": {
             "files_total": s.files_total,
             "files_measured": s.files_measured,

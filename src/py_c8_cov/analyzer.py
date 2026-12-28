@@ -23,6 +23,7 @@ from .resolver import (
     compute_static_reachability,
     extract_import_and_reexport_specifiers,
 )
+from .runner import collect_coverage
 from .v8_engine import parse_v8_coverage
 
 _MAX_SOURCE_READ_BYTES = 262_144  # 256 KB cap per source file for fast repo scanning
@@ -191,11 +192,18 @@ def analyze_repository(
     *,
     artifacts: Sequence[Path | str] | None = None,
     discover_artifacts: bool = True,
+    run_tests: bool = False,
+    timeout_seconds: float = 300.0,
+    test_runner: str | None = None,
 ) -> CoverageReport:
     """Analyze a TS/JS repository combining runtime coverage artifacts (if any) and static reachability.
 
     Strict epistemic guarantees:
     - Never fabricates percentage scores from static links.
+    - Never executes tests unless ``run_tests=True`` is explicitly requested.
+    - When ``run_tests=True`` and no fresh runtime artifact exists, invokes the auto-detected
+      JS/TS runner into a temporary directory and fails closed with structured warnings on
+      missing runner, timeout, or failure (leaving ``coverage_pct=None``).
     - Executable prod files without runtime coverage receive `status="unmeasured"`, `coverage_pct=None`.
     - Non-executable files (.d.ts, pure interfaces/types, pure barrels) receive `status="non_executable"`, `coverage_pct=None`.
     - Tests (unit, integration, E2E, Playwright, type tests) and non-production files (www/, docs,
@@ -306,7 +314,7 @@ def analyze_repository(
         file_reexports=resolved_reexports,
     )
 
-    # 4. Load and merge runtime artifacts if provided or discovered
+    # 4. Load and merge runtime artifacts if provided or discovered (or opt-in run_tests)
     artifact_paths: list[Path] = []
     if artifacts is not None:
         artifact_paths = [Path(a) for a in artifacts]
@@ -315,6 +323,7 @@ def analyze_repository(
 
     runtime_reports: list[CoverageReport] = []
     loaded_artifact_labels: list[str] = []
+    warnings: list[str] = []
     for art_path in artifact_paths:
         try:
             rep = load_coverage_artifact(art_path, source_root=root)
@@ -323,6 +332,17 @@ def analyze_repository(
         if rep.files:
             runtime_reports.append(rep)
             loaded_artifact_labels.append(str(art_path))
+
+    if not runtime_reports and artifacts is None and run_tests:
+        collection = collect_coverage(
+            root,
+            runner=test_runner,
+            timeout_seconds=timeout_seconds,
+        )
+        warnings.extend(collection.warnings)
+        if collection.report is not None and collection.report.files:
+            runtime_reports.append(collection.report)
+            loaded_artifact_labels.extend(collection.report.artifacts)
 
     merged_runtime: CoverageReport | None = (
         merge_reports(runtime_reports) if runtime_reports else None
@@ -393,6 +413,7 @@ def analyze_repository(
         test_files=tuple(sorted(test_files)),
         non_production_files=tuple(sorted(non_prod_files)),
         test_harnesses=tuple(sorted(harnesses)),
+        warnings=tuple(warnings),
     )
     report.recompute_summary()
     return report

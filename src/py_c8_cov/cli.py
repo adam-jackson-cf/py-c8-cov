@@ -148,6 +148,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable automatic runtime coverage artifact discovery",
     )
+    p_analyze.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="Opt-in: execute auto-detected JS/TS test runner with coverage into a temp dir when no runtime artifact exists",
+    )
+    p_analyze.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Timeout in seconds for --run-tests execution (default: 300)",
+    )
+    p_analyze.add_argument(
+        "--runner",
+        choices=["auto", "vitest", "jest", "bun", "c8", "node"],
+        default=None,
+        help="Explicit test runner override for --run-tests",
+    )
     _add_format_flags(p_analyze)
 
     return parser
@@ -172,6 +189,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.repo_root,
                 artifacts=args.artifacts,
                 discover_artifacts=not args.no_discover,
+                run_tests=bool(args.run_tests),
+                timeout_seconds=float(args.timeout),
+                test_runner=args.runner,
             )
         else:
             parser.error(f"Unknown command: {args.command}")

@@ -155,6 +155,7 @@ def merge_reports(reports: Sequence[CoverageReport]) -> CoverageReport:
     test_files: set[str] = set()
     non_prod: set[str] = set()
     harnesses: set[str] = set()
+    warnings: list[str] = []
     source_root: Path | None = None
     modes: set[AnalysisMode] = set()
 
@@ -168,6 +169,9 @@ def merge_reports(reports: Sequence[CoverageReport]) -> CoverageReport:
         test_files.update(rep.test_files)
         non_prod.update(rep.non_production_files)
         harnesses.update(rep.test_harnesses)
+        for w in rep.warnings:
+            if w not in warnings:
+                warnings.append(w)
 
         for path, fc in rep.files.items():
             existing = merged_files.get(path)
@@ -211,6 +215,7 @@ def merge_reports(reports: Sequence[CoverageReport]) -> CoverageReport:
         test_files=tuple(sorted(test_files)),
         non_production_files=tuple(sorted(non_prod)),
         test_harnesses=tuple(sorted(harnesses)),
+        warnings=tuple(warnings),
     )
     result.recompute_summary()
     return result
